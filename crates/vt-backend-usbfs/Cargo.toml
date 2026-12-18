@@ -1,0 +1,17 @@
+[package]
+name = "vt-backend-usbfs"
+description = "VirtualThere USB backend: direct Linux usbfs ioctls on a file descriptor (Linux path or Android UsbDeviceConnection fd)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vt-usb.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "sync", "time", "macros"] }
+futures.workspace = true
+tracing.workspace = true
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "macros", "time", "sync", "test-util"] }
