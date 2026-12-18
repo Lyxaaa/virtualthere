@@ -13,7 +13,7 @@ rust-version = "1.85"
 vt-usb = { path = "crates/vt-usb" }
 vt-proto = { path = "crates/vt-proto" }
 vt-server = { path = "crates/vt-server" }
-vt-backend-nusb = { path = "crates/vt-backend-nusb" }
+vt-backend-usbfs = { path = "crates/vt-backend-usbfs" }
 tokio = { version = "1", features = ["full"] }
 futures = "0.3"
 thiserror = "2"
