@@ -155,13 +155,22 @@ pub struct UrbResult {
 
 impl UrbResult {
     pub fn status(status: i32) -> Self {
-        Self { status, ..Default::default() }
+        Self {
+            status,
+            ..Default::default()
+        }
     }
     pub fn input(data: Vec<u8>) -> Self {
-        Self { data, ..Default::default() }
+        Self {
+            data,
+            ..Default::default()
+        }
     }
     pub fn output(actual_length: u32) -> Self {
-        Self { actual_length, ..Default::default() }
+        Self {
+            actual_length,
+            ..Default::default()
+        }
     }
 }
 
