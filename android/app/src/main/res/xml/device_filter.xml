@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- vendor-id / product-id are DECIMAL here.
+     1118 = 0x045e (Microsoft); 742 = 0x02e6 and 766 = 0x02fe (Xbox Wireless Adapter for Windows). -->
+<resources>
+    <usb-device vendor-id="1118" product-id="742" />
+    <usb-device vendor-id="1118" product-id="766" />
+    <!-- Any other USB device. -->
+    <usb-device />
+</resources>

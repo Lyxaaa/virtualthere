@@ -1,0 +1,15 @@
+# Build output
+.gradle/
+build/
+local.properties
+*.iml
+.idea/
+
+# Native libraries are produced by scripts/build-apk.sh (cargo-ndk), never committed
+app/src/main/jniLibs/
+
+# Release signing material: generated locally by scripts/build-apk.sh, never committed
+signing/
+*.jks
+*.keystore
+keystore.properties
