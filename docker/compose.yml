@@ -1,0 +1,61 @@
+# Two "hosts" on one user-defined bridge network, each with its own IP:
+#   server  - exports simulated USB devices over USB/IP (no hardware, no kernel modules)
+#   client  - a userspace USB/IP client; run `virtualthere list|probe` inside it
+# plus an interoperability check with the stock Linux `usbip` tool from the distro.
+#
+#   docker compose -f docker/compose.yml up -d --build server client
+#   docker compose -f docker/compose.yml exec client virtualthere list -r server
+#   docker compose -f docker/compose.yml --profile interop run --rm usbip-stock
+# or simply: scripts/e2e.sh
+name: virtualthere-demo
+
+services:
+  server:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    image: virtualthere:demo
+    command:
+      - virtualthere-server
+      - --listen=0.0.0.0:3240
+      - --sim=echo
+      - --sim=gamepad
+    networks: [usbnet]
+    healthcheck:
+      test: ["CMD", "virtualthere", "list", "-r", "127.0.0.1"]
+      interval: 2s
+      timeout: 3s
+      retries: 15
+      start_period: 1s
+
+  client:
+    image: virtualthere:demo
+    pull_policy: never
+    command: ["sleep", "infinity"]
+    depends_on:
+      server:
+        condition: service_healthy
+    networks: [usbnet]
+
+  # Stock Debian image: installs the distro `usbip` userspace tool and lists the server's devices.
+  # `usbip list -r` is pure userspace (no vhci_hcd needed), so it works inside a container.
+  usbip-stock:
+    image: debian:bookworm-slim
+    profiles: ["interop"]
+    depends_on:
+      server:
+        condition: service_healthy
+    networks: [usbnet]
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends usbip >/dev/null
+        echo "stock usbip package: $$(dpkg -s usbip | sed -n 's/^Version: //p')"
+        usbip list -r server
+
+networks:
+  usbnet:
+    driver: bridge

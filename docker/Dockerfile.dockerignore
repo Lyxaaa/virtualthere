@@ -1,0 +1,5 @@
+target
+.git
+android
+**/build
+**/.gradle
