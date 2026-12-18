@@ -1,0 +1,9 @@
+[package]
+name = "vt-usb"
+description = "Backend-neutral USB device contract shared by VirtualThere servers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+futures.workspace = true

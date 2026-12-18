@@ -1,0 +1,14 @@
+[package]
+name = "vt-server"
+description = "VirtualThere USB/IP server engine, device registry and simulated devices"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+vt-usb.workspace = true
+tokio.workspace = true
+futures.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+anyhow.workspace = true
