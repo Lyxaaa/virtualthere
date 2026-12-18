@@ -68,6 +68,7 @@ impl EchoDevice {
                     interval: 0,
                 },
             ],
+            custom: None,
         });
         Self {
             inner: Arc::new(Inner {

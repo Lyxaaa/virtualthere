@@ -157,6 +157,7 @@ impl GamepadDevice {
                     interval: 0,
                 },
             ],
+            custom: None,
         });
         Self {
             inner: Arc::new(Inner {

@@ -17,3 +17,4 @@ anyhow.workspace = true
 
 [dev-dependencies]
 vt-client.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
