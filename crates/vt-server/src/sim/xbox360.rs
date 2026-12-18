@@ -32,7 +32,7 @@ use futures::future::BoxFuture;
 use tokio::time::Instant;
 use vt_usb::{DeviceInfo, Direction, TransferType, UrbRequest, UrbResult, UsbDevice, status};
 
-use super::common::{CustomConfig, EpSpec, SimCommon, Spec, lock};
+use super::common::{CustomConfig, EpSpec, SimCommon, Spec, Ticket, Turnstile, lock};
 
 pub const VENDOR_ID: u16 = 0x045e;
 pub const PRODUCT_ID: u16 = 0x028e;
@@ -152,6 +152,7 @@ struct State {
 struct Inner {
     busid: String,
     common: SimCommon,
+    turns: Turnstile,
     state: std::sync::Mutex<State>,
     interval: Duration,
 }
@@ -209,6 +210,7 @@ impl Xbox360Device {
             inner: Arc::new(Inner {
                 busid: busid.to_owned(),
                 common,
+                turns: Turnstile::new(),
                 state: std::sync::Mutex::new(State {
                     counter: 0,
                     last_report: None,
@@ -307,38 +309,46 @@ impl Inner {
         UrbResult::status(status::STALL)
     }
 
-    async fn handle(&self, urb: UrbRequest) -> UrbResult {
+    /// Everything that does not wait. `submit` runs this before returning its future, so LED and
+    /// rumble packets and control requests take effect in submission order.
+    fn immediate(&self, urb: &UrbRequest) -> Option<UrbResult> {
         if urb.endpoint == 0 {
             if urb.setup[0] & 0x60 == 0x40 {
-                return self.vendor_request(&urb);
+                return Some(self.vendor_request(urb));
             }
-            return self.common.control(&urb);
+            return Some(self.common.control(urb));
         }
         match (urb.endpoint, urb.direction, urb.transfer_type) {
-            (1, Direction::In, TransferType::Interrupt) => {
-                if self.common.is_halted(EP_INT_IN) {
-                    return UrbResult::status(status::STALL);
-                }
-                let mut report = self.next_report().await.to_vec();
-                if (urb.length as usize) < report.len() {
-                    report.truncate(urb.length as usize);
-                    return UrbResult {
-                        status: status::OVERFLOW,
-                        data: report,
-                        ..Default::default()
-                    };
-                }
-                UrbResult::input(report)
-            }
+            (1, Direction::In, TransferType::Interrupt) => self
+                .common
+                .is_halted(EP_INT_IN)
+                .then(|| UrbResult::status(status::STALL)),
             (1, Direction::Out, TransferType::Interrupt) => {
                 if self.common.is_halted(EP_INT_OUT) {
-                    return UrbResult::status(status::STALL);
+                    return Some(UrbResult::status(status::STALL));
                 }
                 self.output(&urb.data);
-                UrbResult::output(urb.data.len() as u32)
+                Some(UrbResult::output(urb.data.len() as u32))
             }
-            _ => UrbResult::status(status::STALL),
+            _ => Some(UrbResult::status(status::STALL)),
         }
+    }
+
+    /// The interrupt IN that waits for the next report (only reached when `immediate` returned
+    /// `None`).
+    async fn wait_in(&self, urb: UrbRequest, ticket: Ticket) -> UrbResult {
+        ticket.turn().await;
+        let mut report = self.next_report().await.to_vec();
+        ticket.finish();
+        if (urb.length as usize) < report.len() {
+            report.truncate(urb.length as usize);
+            return UrbResult {
+                status: status::OVERFLOW,
+                data: report,
+                ..Default::default()
+            };
+        }
+        UrbResult::input(report)
     }
 
     fn reset_state(&self) {
@@ -377,8 +387,13 @@ impl UsbDevice for Xbox360Device {
     }
 
     fn submit(&self, urb: UrbRequest) -> BoxFuture<'static, UrbResult> {
+        if let Some(r) = self.inner.immediate(&urb) {
+            return Box::pin(std::future::ready(r));
+        }
+        // take the place in the reader line now, in submission order
+        let ticket = self.inner.turns.ticket();
         let inner = self.inner.clone();
-        Box::pin(async move { inner.handle(urb).await })
+        Box::pin(async move { inner.wait_in(urb, ticket).await })
     }
 
     fn set_configuration(&self, value: u8) -> BoxFuture<'_, i32> {

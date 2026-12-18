@@ -4,6 +4,10 @@
 //! - a **reader** (this task) decodes commands and spawns one task per `CMD_SUBMIT`;
 //! - every reply goes through an unbounded channel to a single **writer** task, which serialises
 //!   whole frames onto the socket;
+//! - URBs on one endpoint complete in submission order: a finished URB waits for the ones ahead of
+//!   it on the same endpoint and direction before its `RET_SUBMIT` is queued (real controllers do
+//!   this; `cdc_acm` keeps several bulk IN URBs pending and treats completion order as stream
+//!   order);
 //! - a `seqnum -> Pending` table decides, race-free, who owns the single terminal outcome of a
 //!   URB: whoever *removes* the entry (the completing task, or the unlink handler) wins. The
 //!   completing task enqueues its `RET_SUBMIT` while still holding the table lock, so a later
@@ -11,12 +15,13 @@
 //! - memory is bounded by a per-session byte budget covering in-flight URBs *and* replies that are
 //!   queued but not yet written.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -188,6 +193,47 @@ where
 struct Pending {
     cancel: CancellationToken,
     cost: usize,
+    /// Endpoint lane (number, is-IN) the URB completes in order with; `None` for endpoint 0.
+    lane: Option<LaneKey>,
+}
+
+type LaneKey = (u8, bool);
+
+/// Submission order of the URBs in flight on one endpoint and direction, plus the replies of
+/// those that finished early and wait for their predecessors.
+#[derive(Default)]
+struct Lane {
+    order: VecDeque<u32>,
+    done: HashMap<u32, Reply>,
+}
+
+#[derive(Default)]
+struct PendingTable {
+    urbs: HashMap<u32, Pending>,
+    lanes: HashMap<LaneKey, Lane>,
+}
+
+impl PendingTable {
+    /// Take every reply at the head of the lane that is ready, in order.
+    fn drain_ready(&mut self, key: LaneKey) -> Vec<(Reply, usize)> {
+        let mut ready = Vec::new();
+        let Some(lane) = self.lanes.get_mut(&key) else {
+            return ready;
+        };
+        while let Some(&head) = lane.order.front() {
+            let Some(reply) = lane.done.remove(&head) else {
+                break;
+            };
+            lane.order.pop_front();
+            if let Some(p) = self.urbs.remove(&head) {
+                ready.push((reply, p.cost));
+            }
+        }
+        if lane.order.is_empty() {
+            self.lanes.remove(&key);
+        }
+        ready
+    }
 }
 
 struct Outgoing {
@@ -198,7 +244,7 @@ struct Outgoing {
 struct Session {
     device: Arc<dyn UsbDevice>,
     devid: u32,
-    pending: Mutex<HashMap<u32, Pending>>,
+    pending: Mutex<PendingTable>,
     tx: mpsc::UnboundedSender<Outgoing>,
     /// Bytes accounted to in-flight URBs and queued replies.
     inflight: Arc<AtomicUsize>,
@@ -229,7 +275,7 @@ async fn urb_phase<S>(
         ))),
         device,
         devid,
-        pending: Mutex::new(HashMap::new()),
+        pending: Mutex::new(PendingTable::default()),
         tx,
         inflight: inflight.clone(),
         active_alt: Mutex::new(HashMap::new()),
@@ -433,17 +479,27 @@ impl Session {
         let cancel = self.token.child_token();
         {
             let mut pending = lock(&self.pending);
-            if pending.contains_key(&s.seqnum) {
+            if pending.urbs.contains_key(&s.seqnum) {
                 drop(pending);
                 self.inflight.fetch_sub(cost, Ordering::AcqRel);
                 tracing::warn!(seq = s.seqnum, "duplicate seqnum in flight");
                 return false;
             }
-            pending.insert(
+            let lane = (s.ep != 0).then_some((s.ep, dir == Direction::In));
+            if let Some(key) = lane {
+                pending
+                    .lanes
+                    .entry(key)
+                    .or_default()
+                    .order
+                    .push_back(s.seqnum);
+            }
+            pending.urbs.insert(
                 s.seqnum,
                 Pending {
                     cancel: cancel.clone(),
                     cost,
+                    lane,
                 },
             );
         }
@@ -473,19 +529,38 @@ impl Session {
         };
         let wire_dir = s.direction;
         let session = self.clone();
+        // `UsbDevice::submit` is called here, on the reader task, so devices see URBs in exactly
+        // the order the client sent them (USB requires in-order processing per endpoint; the
+        // kernel's cdc_acm queues many bulk OUT URBs back to back). Only waiting for the result
+        // happens on the spawned task.
+        let work = self.start(req);
         self.tracker.spawn(async move {
             let result = tokio::select! {
                 biased;
                 // Unlinked or session ended: dropping the future cancels the backend transfer.
                 _ = cancel.cancelled() => return,
-                r = session.execute(req) => r,
+                r = work => r,
             };
             let reply = build_reply(seqnum, wire_dir, requested, result);
             // Claim the single terminal outcome and enqueue under the same lock: if the entry is
             // gone, an unlink (or session teardown) owns the outcome and this reply is discarded.
             let mut pending = lock(&session.pending);
-            if pending.remove(&seqnum).is_some() {
-                session.enqueue(&reply, cost);
+            let Some(lane) = pending.urbs.get(&seqnum).map(|p| p.lane) else {
+                return;
+            };
+            match lane {
+                None => {
+                    pending.urbs.remove(&seqnum);
+                    session.enqueue(&reply, cost);
+                }
+                Some(key) => {
+                    if let Some(l) = pending.lanes.get_mut(&key) {
+                        l.done.insert(seqnum, reply);
+                    }
+                    for (reply, cost) in pending.drain_ready(key) {
+                        session.enqueue(&reply, cost);
+                    }
+                }
             }
         });
         true
@@ -501,11 +576,22 @@ impl Session {
             );
             return false;
         }
-        let removed = lock(&self.pending).remove(&u.unlink_seqnum);
+        let mut pending = lock(&self.pending);
+        let removed = pending.urbs.remove(&u.unlink_seqnum);
         let status = match removed {
             Some(p) => {
                 p.cancel.cancel();
                 self.inflight.fetch_sub(p.cost, Ordering::AcqRel);
+                if let Some(key) = p.lane {
+                    if let Some(l) = pending.lanes.get_mut(&key) {
+                        l.order.retain(|&q| q != u.unlink_seqnum);
+                        l.done.remove(&u.unlink_seqnum);
+                    }
+                    // URBs queued behind the unlinked one may now be at the head
+                    for (reply, cost) in pending.drain_ready(key) {
+                        self.enqueue(&reply, cost);
+                    }
+                }
                 status::UNLINKED
             }
             // Already completed (its RET_SUBMIT was enqueued first) or never seen.
@@ -521,14 +607,17 @@ impl Session {
         true
     }
 
-    async fn execute(&self, req: UrbRequest) -> UrbResult {
+    /// Begin executing one URB. Calls the device synchronously (see `handle_submit`) and returns
+    /// the future that completes it.
+    fn start(self: &Arc<Self>, req: UrbRequest) -> BoxFuture<'static, UrbResult> {
         if req.endpoint == 0
             && req.direction == Direction::Out
             && let Some(special) = classify_special(&req.setup)
         {
-            return UrbResult::status(self.run_special(special).await);
+            let session = self.clone();
+            return Box::pin(async move { UrbResult::status(session.run_special(special).await) });
         }
-        self.device.submit(req).await
+        self.device.submit(req)
     }
 
     async fn run_special(&self, special: Special) -> i32 {

@@ -1054,3 +1054,116 @@ async fn sim_xbox360_streams_pattern_and_logs_output_packets() {
         })
     );
 }
+
+/// Regression test: URBs queued back to back on one endpoint (cdc_acm keeps 16 bulk OUT URBs in
+/// flight) must reach the device in submission order. The first version of the engine spawned a
+/// task per URB and called `UsbDevice::submit` inside it, which reordered them under load and
+/// corrupted the stock kernel's `/dev/ttyACM0` loopback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipelined_bulk_out_urbs_reach_the_device_in_order() {
+    let h = start(
+        &[],
+        vec![Arc::new(vt_server::sim::CdcAcmDevice::new("1-1"))],
+    )
+    .await;
+    let d = import(&h, "1-1").await;
+    let mut expected = Vec::new();
+    let mut pending = Vec::new();
+    for i in 0..600u32 {
+        let chunk: Vec<u8> = (0..512u32).map(|j| (i * 7 + j) as u8).collect();
+        expected.extend_from_slice(&chunk);
+        pending.push(d.submit(UrbSpec::output(2, chunk)).unwrap());
+    }
+    for p in pending {
+        p.wait().await.unwrap().ok().unwrap();
+    }
+    let mut back = Vec::new();
+    while back.len() < expected.len() {
+        back.extend(d.transfer_in(1, 4096).await.unwrap());
+    }
+    assert_eq!(back.len(), expected.len());
+    let first_bad = back.iter().zip(&expected).position(|(a, b)| a != b);
+    assert_eq!(first_bad, None, "first reordered byte");
+}
+
+/// Counterpart for IN: several bulk IN URBs pending at once (cdc_acm keeps two) must be completed
+/// in submission order, each with the next bytes of the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_bulk_in_urbs_complete_in_submission_order() {
+    let h = start(
+        &[],
+        vec![Arc::new(vt_server::sim::CdcAcmDevice::new("1-1"))],
+    )
+    .await;
+    let d = import(&h, "1-1").await;
+    for round in 0..20u32 {
+        let pending: Vec<_> = (0..4)
+            .map(|_| d.submit(UrbSpec::input(1, 256)).unwrap())
+            .collect();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let stream: Vec<u8> = (0..1024u32).map(|i| (i + round) as u8).collect();
+        d.transfer_out(2, stream.clone()).await.unwrap();
+        for (i, p) in pending.into_iter().enumerate() {
+            let data = p.wait().await.unwrap().ok().unwrap().data;
+            assert_eq!(
+                data,
+                &stream[i * 256..(i + 1) * 256],
+                "round {round} URB {i}"
+            );
+        }
+    }
+}
+
+/// A real controller completes the URBs of one endpoint in submission order, and `cdc_acm` relies
+/// on it (it keeps two bulk IN URBs pending and appends their data in completion order). A URB
+/// that the backend finishes early must therefore wait for the ones ahead of it on the same
+/// endpoint, without holding up other endpoints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replies_on_one_endpoint_are_sent_in_submission_order() {
+    let (dev, probe) = TestDevice::new("1-1");
+    let h = start(&[], vec![dev]).await;
+    let d = import(&h, "1-1").await;
+
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+    let mut seqs = Vec::new();
+    for i in 0..3u32 {
+        let mut spec = UrbSpec::input(3, 16);
+        spec.interval = -1; // completes when the test opens its gate
+        let urb = d.submit(spec).unwrap();
+        seqs.push(urb.seqnum());
+        let done_tx = done_tx.clone();
+        tokio::spawn(async move {
+            urb.wait().await.unwrap();
+            let _ = done_tx.send(i);
+        });
+    }
+    wait_until("all three URBs reached the backend", || {
+        probe.started.load(Ordering::SeqCst) == 3
+    })
+    .await;
+
+    // finish them back to front: nothing may be delivered until the first one is done
+    probe.gate(seqs[2]).notify_one();
+    probe.gate(seqs[1]).notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), done_rx.recv())
+            .await
+            .is_err(),
+        "a later URB overtook the first one"
+    );
+    // other endpoints are not held up by the stalled head of endpoint 3
+    assert_eq!(d.transfer_out(2, vec![9]).await.unwrap(), 1);
+    probe.gate(seqs[0]).notify_one();
+    // once the head is done, the two behind it follow
+    let mut done = Vec::new();
+    for _ in 0..3 {
+        done.push(
+            tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    done.sort_unstable();
+    assert_eq!(done, [0, 1, 2]);
+}

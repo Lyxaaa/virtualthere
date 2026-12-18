@@ -21,6 +21,7 @@ for mod in virtio_net failover net_failover usbip-core vhci-hcd usbhid hid-gener
   done
 done
 cp $M/modules.* $R$M/ 2>/dev/null || true
+[ -x /opt/kc/vt-guest-test ] && cp /opt/kc/vt-guest-test $R/bin/vt-guest-test
 cp /opt/kc/init $R/init && chmod +x $R/init
 (cd $R && find . | cpio -o -H newc 2>/dev/null | gzip -1) > /opt/kc/initramfs.gz
 cp /boot/vmlinuz-$KVER /opt/kc/vmlinuz

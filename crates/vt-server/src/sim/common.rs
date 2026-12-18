@@ -1,8 +1,8 @@
 //! Descriptor building and standard control request handling shared by the simulated devices.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
 use vt_usb::{DeviceInfo, InterfaceInfo, Speed, UrbRequest, UrbResult, status};
@@ -301,11 +301,106 @@ impl SimCommon {
     }
 }
 
-/// A byte FIFO whose readers wait until data arrives. Cancel-safe: bytes are taken in the same
-/// poll that completes the wait, so a dropped read never loses data.
+/// Hands out numbered tickets so that IN URBs pending on one endpoint complete in the order they
+/// were submitted (USB processes an endpoint's transfers in order; a client such as `cdc_acm`
+/// keeps several bulk IN URBs queued and expects their data in sequence). Take the ticket with
+/// [`Turnstile::ticket`] in the synchronous part of `UsbDevice::submit`, then `await`
+/// [`Ticket::turn`] in the returned future. Dropping a ticket (URB unlinked) or calling
+/// [`Ticket::finish`] passes the turn on.
+pub(crate) struct Turnstile {
+    shared: Arc<TurnShared>,
+}
+
+struct TurnShared {
+    state: Mutex<TurnState>,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct TurnState {
+    next: u64,
+    serving: u64,
+    /// Finished or abandoned tickets that are not at the front yet.
+    released: BTreeSet<u64>,
+}
+
+pub(crate) struct Ticket {
+    id: u64,
+    shared: Arc<TurnShared>,
+    released: bool,
+}
+
+impl Turnstile {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(TurnShared {
+                state: Mutex::new(TurnState::default()),
+                notify: Notify::new(),
+            }),
+        }
+    }
+
+    pub fn ticket(&self) -> Ticket {
+        let mut st = lock(&self.shared.state);
+        let id = st.next;
+        st.next += 1;
+        Ticket {
+            id,
+            shared: self.shared.clone(),
+            released: false,
+        }
+    }
+}
+
+impl Ticket {
+    /// Wait until every earlier ticket has finished or been dropped.
+    pub async fn turn(&self) {
+        loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if lock(&self.shared.state).serving == self.id {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        {
+            let mut guard = lock(&self.shared.state);
+            let st = &mut *guard;
+            st.released.insert(self.id);
+            while st.released.remove(&st.serving) {
+                st.serving += 1;
+            }
+        }
+        self.shared.notify.notify_waiters();
+    }
+
+    /// Pass the turn on (also happens on drop).
+    pub fn finish(mut self) {
+        self.release();
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A byte FIFO whose readers wait until data arrives. Readers are served in ticket order.
+/// Cancel-safe: bytes are taken in the same poll that completes the wait, so a dropped read never
+/// loses data.
 pub(crate) struct ByteQueue {
     queue: Mutex<VecDeque<u8>>,
     notify: Notify,
+    turns: Turnstile,
 }
 
 impl ByteQueue {
@@ -313,6 +408,7 @@ impl ByteQueue {
         Self {
             queue: Mutex::new(VecDeque::new()),
             notify: Notify::new(),
+            turns: Turnstile::new(),
         }
     }
 
@@ -332,8 +428,14 @@ impl ByteQueue {
         lock(&self.queue).len()
     }
 
-    /// Wait until at least one byte is queued, then take up to `max` bytes.
-    pub async fn pop(&self, max: usize) -> Vec<u8> {
+    /// Reserve a place in the reader line; call synchronously from `submit`.
+    pub fn reserve(&self) -> Ticket {
+        self.turns.ticket()
+    }
+
+    /// When it is `ticket`'s turn and at least one byte is queued, take up to `max` bytes.
+    pub async fn pop(&self, ticket: Ticket, max: usize) -> Vec<u8> {
+        ticket.turn().await;
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -342,7 +444,9 @@ impl ByteQueue {
                 let mut q = lock(&self.queue);
                 if !q.is_empty() {
                     let n = max.min(q.len());
-                    return q.drain(..n).collect();
+                    let out = q.drain(..n).collect();
+                    ticket.finish();
+                    return out;
                 }
             }
             notified.await;
@@ -351,10 +455,11 @@ impl ByteQueue {
 }
 
 /// A FIFO of whole packets (each delivered by exactly one IN URB), bounded to `cap` packets;
-/// pushing beyond that drops the oldest. Same cancel-safety as [`ByteQueue`].
+/// pushing beyond that drops the oldest. Same ordering and cancel-safety as [`ByteQueue`].
 pub(crate) struct PacketQueue {
     queue: Mutex<VecDeque<Vec<u8>>>,
     notify: Notify,
+    turns: Turnstile,
     cap: usize,
 }
 
@@ -363,6 +468,7 @@ impl PacketQueue {
         Self {
             queue: Mutex::new(VecDeque::new()),
             notify: Notify::new(),
+            turns: Turnstile::new(),
             cap,
         }
     }
@@ -382,17 +488,75 @@ impl PacketQueue {
         lock(&self.queue).clear();
     }
 
-    /// Wait until a packet is queued and take it.
-    pub async fn pop(&self) -> Vec<u8> {
+    /// Reserve a place in the reader line; call synchronously from `submit`.
+    pub fn reserve(&self) -> Ticket {
+        self.turns.ticket()
+    }
+
+    /// When it is `ticket`'s turn and a packet is queued, take it.
+    pub async fn pop(&self, ticket: Ticket) -> Vec<u8> {
+        ticket.turn().await;
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
             if let Some(p) = lock(&self.queue).pop_front() {
+                ticket.finish();
                 return p;
             }
             notified.await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pending_readers_are_served_in_ticket_order() {
+        let q = Arc::new(ByteQueue::new());
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let ticket = q.reserve(); // taken in submission order, before the tasks run
+            let q = q.clone();
+            readers.push(tokio::spawn(async move { q.pop(ticket, 4).await }));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        q.push(&(0..32u8).collect::<Vec<_>>());
+        for (i, r) in readers.into_iter().enumerate() {
+            let got = r.await.unwrap();
+            let want: Vec<u8> = (0..4u8).map(|j| i as u8 * 4 + j).collect();
+            assert_eq!(got, want, "reader {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_ticket_passes_the_turn_on_without_losing_data() {
+        let q = Arc::new(ByteQueue::new());
+        let first = q.reserve();
+        let second = q.reserve();
+        let third = q.reserve();
+        // the first reader is cancelled (URB unlinked) while it is waiting for data
+        let waiting = tokio::time::timeout(Duration::from_millis(20), q.pop(first, 8)).await;
+        assert!(waiting.is_err());
+        drop(second); // abandoned before it ever ran
+        q.push(&[1, 2, 3]);
+        assert_eq!(q.pop(third, 8).await, [1, 2, 3]);
+        assert_eq!(q.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn packet_queue_is_ordered_and_bounded() {
+        let q = PacketQueue::new(2);
+        q.push(vec![1]);
+        q.push(vec![2]);
+        q.push(vec![3]); // drops the oldest
+        let (a, b) = (q.reserve(), q.reserve());
+        assert_eq!(q.pop(a).await, [2]);
+        assert_eq!(q.pop(b).await, [3]);
     }
 }
 

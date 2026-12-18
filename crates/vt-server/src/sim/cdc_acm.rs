@@ -17,7 +17,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use vt_usb::{DeviceInfo, Direction, TransferType, UrbRequest, UrbResult, UsbDevice, status};
 
-use super::common::{ByteQueue, CustomConfig, EpSpec, PacketQueue, SimCommon, Spec, lock};
+use super::common::{ByteQueue, CustomConfig, EpSpec, PacketQueue, SimCommon, Spec, Ticket, lock};
 
 pub const VENDOR_ID: u16 = 0x1209;
 pub const PRODUCT_ID: u16 = 0x0002;
@@ -84,6 +84,7 @@ struct Line {
 }
 
 struct Inner {
+    busid: String,
     common: SimCommon,
     data: ByteQueue,
     notifications: PacketQueue,
@@ -147,6 +148,7 @@ impl CdcAcmDevice {
         });
         Self {
             inner: Arc::new(Inner {
+                busid: busid.to_owned(),
                 common,
                 data: ByteQueue::new(),
                 notifications: PacketQueue::new(16),
@@ -192,6 +194,15 @@ impl Inner {
                     return UrbResult::status(status::STALL);
                 };
                 lock(&self.line).coding = coding;
+                let c = LineCoding::from_bytes(&coding);
+                tracing::info!(
+                    "cdc-acm {}: SET_LINE_CODING {} baud, {} data bits, parity {}, stop {}",
+                    self.busid,
+                    c.baud,
+                    c.data_bits,
+                    c.parity,
+                    c.stop_bits
+                );
                 UrbResult::output(urb.data.len() as u32)
             }
             (true, REQ_GET_LINE_CODING) => {
@@ -201,6 +212,12 @@ impl Inner {
             }
             (false, REQ_SET_CONTROL_LINE_STATE) => {
                 lock(&self.line).control_state = value;
+                tracing::info!(
+                    "cdc-acm {}: SET_CONTROL_LINE_STATE DTR={} RTS={}",
+                    self.busid,
+                    value & 1,
+                    (value >> 1) & 1
+                );
                 // SERIAL_STATE: DCD (bit 0) and DSR (bit 1) follow DTR (bit 0 of wValue)
                 let state: u16 = if value & 1 != 0 { 0x0003 } else { 0 };
                 let mut n = vec![0xa1, NOTIFY_SERIAL_STATE, 0, 0, 0, 0, 2, 0];
@@ -216,50 +233,56 @@ impl Inner {
         }
     }
 
-    async fn handle(&self, urb: UrbRequest) -> UrbResult {
+    /// Everything that does not wait. `submit` runs this before returning its future, so effects
+    /// (queued OUT data, class requests) happen in the order URBs were submitted: the kernel
+    /// queues many bulk OUT URBs back to back and the loopback must not reorder them.
+    fn immediate(&self, urb: &UrbRequest) -> Option<UrbResult> {
         if urb.endpoint == 0 {
             if urb.setup[0] & 0x60 == 0x20 {
-                return self.class_request(&urb);
+                return Some(self.class_request(urb));
             }
-            return self.common.control(&urb);
+            return Some(self.common.control(urb));
         }
         match (urb.endpoint, urb.direction, urb.transfer_type) {
-            (3, Direction::In, TransferType::Interrupt) => {
-                if self.common.is_halted(EP_NOTIFY_IN) {
-                    return UrbResult::status(status::STALL);
-                }
-                let mut n = self.notifications.pop().await;
-                if (urb.length as usize) < n.len() {
-                    n.truncate(urb.length as usize);
-                    return UrbResult {
-                        status: status::OVERFLOW,
-                        data: n,
-                        ..Default::default()
-                    };
-                }
-                UrbResult::input(n)
-            }
+            (3, Direction::In, TransferType::Interrupt) => self
+                .common
+                .is_halted(EP_NOTIFY_IN)
+                .then(|| UrbResult::status(status::STALL)),
             (2, Direction::Out, TransferType::Bulk) => {
                 if self.common.is_halted(EP_BULK_OUT) {
-                    return UrbResult::status(status::STALL);
+                    return Some(UrbResult::status(status::STALL));
                 }
                 if self.data.len() + urb.data.len() > MAX_BUFFERED {
-                    return UrbResult::status(status::IO);
+                    return Some(UrbResult::status(status::IO));
                 }
                 self.data.push(&urb.data);
-                UrbResult::output(urb.data.len() as u32)
+                Some(UrbResult::output(urb.data.len() as u32))
             }
             (1, Direction::In, TransferType::Bulk) => {
                 if self.common.is_halted(EP_BULK_IN) {
-                    return UrbResult::status(status::STALL);
+                    return Some(UrbResult::status(status::STALL));
                 }
-                if urb.length == 0 {
-                    return UrbResult::input(Vec::new());
-                }
-                UrbResult::input(self.data.pop(urb.length as usize).await)
+                (urb.length == 0).then(|| UrbResult::input(Vec::new()))
             }
-            _ => UrbResult::status(status::STALL),
+            _ => Some(UrbResult::status(status::STALL)),
         }
+    }
+
+    /// The IN transfers that wait (only reached when `immediate` returned `None`).
+    async fn wait_in(&self, urb: UrbRequest, ticket: Ticket) -> UrbResult {
+        if urb.endpoint == 3 {
+            let mut n = self.notifications.pop(ticket).await;
+            if (urb.length as usize) < n.len() {
+                n.truncate(urb.length as usize);
+                return UrbResult {
+                    status: status::OVERFLOW,
+                    data: n,
+                    ..Default::default()
+                };
+            }
+            return UrbResult::input(n);
+        }
+        UrbResult::input(self.data.pop(ticket, urb.length as usize).await)
     }
 
     fn reset_state(&self) {
@@ -296,8 +319,17 @@ impl UsbDevice for CdcAcmDevice {
     }
 
     fn submit(&self, urb: UrbRequest) -> BoxFuture<'static, UrbResult> {
+        if let Some(r) = self.inner.immediate(&urb) {
+            return Box::pin(std::future::ready(r));
+        }
+        // take the place in the reader line now, in submission order
+        let ticket = if urb.endpoint == 3 {
+            self.inner.notifications.reserve()
+        } else {
+            self.inner.data.reserve()
+        };
         let inner = self.inner.clone();
-        Box::pin(async move { inner.handle(urb).await })
+        Box::pin(async move { inner.wait_in(urb, ticket).await })
     }
 
     fn set_configuration(&self, value: u8) -> BoxFuture<'_, i32> {

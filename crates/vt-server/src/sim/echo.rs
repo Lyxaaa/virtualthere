@@ -8,7 +8,7 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use vt_usb::{DeviceInfo, Direction, TransferType, UrbRequest, UrbResult, UsbDevice, status};
 
-use super::common::{ByteQueue, EpSpec, SimCommon, Spec};
+use super::common::{ByteQueue, EpSpec, SimCommon, Spec, Ticket};
 
 /// Bulk OUT endpoint address.
 pub const EP_OUT: u8 = 0x01;
@@ -80,29 +80,33 @@ impl EchoDevice {
 }
 
 impl Inner {
-    async fn handle(&self, urb: UrbRequest) -> UrbResult {
+    /// Everything that does not wait. `submit` runs this before returning its future, so effects
+    /// (queued OUT data, control requests) happen in the order URBs were submitted.
+    fn immediate(&self, urb: &UrbRequest) -> Option<UrbResult> {
         if urb.endpoint == 0 {
-            return self.common.control(&urb);
+            return Some(self.common.control(urb));
         }
         match (urb.endpoint, urb.direction, urb.transfer_type) {
             (1, Direction::Out, TransferType::Bulk) => {
                 if self.common.is_halted(EP_OUT) {
-                    return UrbResult::status(status::STALL);
+                    return Some(UrbResult::status(status::STALL));
                 }
                 self.queue.push(&urb.data);
-                UrbResult::output(urb.data.len() as u32)
+                Some(UrbResult::output(urb.data.len() as u32))
             }
             (1, Direction::In, TransferType::Bulk) => {
                 if self.common.is_halted(EP_IN) {
-                    return UrbResult::status(status::STALL);
+                    return Some(UrbResult::status(status::STALL));
                 }
-                if urb.length == 0 {
-                    return UrbResult::input(Vec::new());
-                }
-                UrbResult::input(self.queue.pop(urb.length as usize).await)
+                (urb.length == 0).then(|| UrbResult::input(Vec::new()))
             }
-            _ => UrbResult::status(status::STALL),
+            _ => Some(UrbResult::status(status::STALL)),
         }
+    }
+
+    /// The bulk IN that waits for data (only reached when `immediate` returned `None`).
+    async fn wait_in(&self, urb: UrbRequest, ticket: Ticket) -> UrbResult {
+        UrbResult::input(self.queue.pop(ticket, urb.length as usize).await)
     }
 }
 
@@ -127,8 +131,13 @@ impl UsbDevice for EchoDevice {
     }
 
     fn submit(&self, urb: UrbRequest) -> BoxFuture<'static, UrbResult> {
+        if let Some(r) = self.inner.immediate(&urb) {
+            return Box::pin(std::future::ready(r));
+        }
+        // take the place in the reader line now, in submission order
+        let ticket = self.inner.queue.reserve();
         let inner = self.inner.clone();
-        Box::pin(async move { inner.handle(urb).await })
+        Box::pin(async move { inner.wait_in(urb, ticket).await })
     }
 
     fn set_configuration(&self, value: u8) -> BoxFuture<'_, i32> {
