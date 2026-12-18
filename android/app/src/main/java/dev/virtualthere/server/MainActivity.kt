@@ -274,6 +274,9 @@ class MainActivity : Activity() {
         val ip = ips.firstOrNull() ?: "<box-ip>"
         val busids = ShareController.sharedBusids().sorted()
         cmdView.text = buildString {
+            append("Setup kit (PowerShell, keeps it attached):\n")
+            append(".\\Connect-VirtualThere.ps1 -Box $ip -Watch\n\n")
+            append("Or by hand (usbip.exe):\n")
             append("usbip.exe list -r $ip")
             if (busids.isEmpty()) append("\n(share a device below to get its attach command)")
             for (b in busids) append("\nusbip.exe attach -r $ip -b $b")
@@ -337,8 +340,8 @@ class MainActivity : Activity() {
         })
         val statusLine = when (st.state) {
             ShareState.SHARED -> "Shared as busid ${st.busid}"
-            ShareState.REQUESTING_PERMISSION -> "Waiting for USB permission (answer the dialog with the remote)"
-            ShareState.DENIED -> "USB permission denied. Press Share to ask again."
+            ShareState.REQUESTING_PERMISSION -> "Waiting for USB permission: answer the dialog with the remote and tick \"Use by default for this USB device\" so Android grants it again after the adapter re-enumerates"
+            ShareState.DENIED -> "USB permission denied. Press Share to ask again and choose OK (tick \"Use by default for this USB device\")."
             ShareState.ERROR -> "Error: ${st.message}"
             ShareState.IDLE -> "Not shared"
         }

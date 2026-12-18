@@ -278,6 +278,8 @@ object ShareController {
                 }
             }
             diagnoseText = text
+            // Also to logcat, so `adb logcat -d -s VirtualThere` captures the whole report.
+            for (line in text.lineSequence()) android.util.Log.i("VirtualThere", "diag: $line")
             log("Diagnose finished for ${label(d)}")
             notifyChanged()
         }
