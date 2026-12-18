@@ -21,3 +21,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+vt-client = { path = "crates/vt-client" }
+tokio-util = { version = "0.7", features = ["rt"] }
+rand = "0.9"

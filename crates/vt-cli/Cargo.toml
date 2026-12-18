@@ -1,0 +1,29 @@
+[package]
+name = "vt-cli"
+description = "VirtualThere command line tools: virtualthere-server and virtualthere"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "virtualthere-server"
+path = "src/bin/virtualthere-server.rs"
+
+[[bin]]
+name = "virtualthere"
+path = "src/bin/virtualthere.rs"
+
+[dependencies]
+vt-usb.workspace = true
+vt-server.workspace = true
+vt-client.workspace = true
+vt-proto.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+futures.workspace = true

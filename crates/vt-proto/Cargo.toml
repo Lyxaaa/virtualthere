@@ -1,0 +1,13 @@
+[package]
+name = "vt-proto"
+description = "USB/IP v1.1.1 wire codec (management and URB phases) with strict bounds"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+tokio = { workspace = true, features = ["io-util"] }
+thiserror.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full"] }
