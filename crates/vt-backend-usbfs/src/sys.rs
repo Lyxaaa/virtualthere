@@ -64,7 +64,7 @@ impl UsbdevfsUrb {
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(size_of::<UsbdevfsUrb>() == 56);
 #[cfg(target_pointer_width = "32")]
-const _: () = assert!(size_of::<UsbdevfsUrb>() == 48);
+const _: () = assert!(size_of::<UsbdevfsUrb>() == 44);
 
 /// `struct usbdevfs_ctrltransfer`.
 #[repr(C)]

@@ -690,3 +690,11 @@ async fn stress_submit_complete_discard_races_do_not_leak() {
     assert_eq!(dev.live_urbs(), 0, "no URB slot leaked");
     assert!(fake.pending().is_empty());
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn identify_reads_vid_pid_and_serial() {
+    let fake = FakeIo::new(testdata::xbox_02fe());
+    let id = identify(&*fake).unwrap();
+    assert_eq!((id.vendor_id, id.product_id), (0x045e, 0x02fe));
+    assert_eq!(id.serial.as_deref(), Some("SN123"));
+}

@@ -6,7 +6,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::device::{Location, Params, UsbfsDevice};
+use crate::device::{Identity, Location, Params, UsbfsDevice, identify};
 use crate::sys::FdIo;
 
 /// One USB device found in `/sys/bus/usb/devices`.
@@ -105,14 +105,25 @@ pub fn parse_usbfs_path(path: &Path) -> Option<(u32, u32)> {
     Some((bus, dev))
 }
 
+/// Linux `dev_t` -> (major, minor), as in `<sys/sysmacros.h>`.
+fn split_dev(rdev: u64) -> (u32, u32) {
+    let major = ((rdev >> 8) & 0xfff) | ((rdev >> 32) & !0xfff);
+    let minor = (rdev & 0xff) | ((rdev >> 12) & !0xff);
+    (major as u32, minor as u32)
+}
+
 /// Work out bus/device number and path of an fd: from `fstat` (usbfs char device 189:minor,
 /// `minor = (bus-1)*128 + (dev-1)`), else from `/proc/self/fd`.
+#[allow(clippy::useless_conversion)] // field widths differ per target
 pub fn locate(fd: BorrowedFd<'_>) -> Location {
     let raw = fd.as_raw_fd();
     // SAFETY: `st` is written by fstat on a valid fd.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(raw, &mut st) } == 0 && (st.st_mode & libc::S_IFMT) == libc::S_IFCHR {
-        let (major, minor) = (libc::major(st.st_rdev), libc::minor(st.st_rdev));
+    // Field widths differ between 32/64-bit Linux and Android libcs: widen explicitly.
+    if unsafe { libc::fstat(raw, &mut st) } == 0
+        && (u32::from(st.st_mode) & u32::from(libc::S_IFMT)) == u32::from(libc::S_IFCHR)
+    {
+        let (major, minor) = split_dev(u64::from(st.st_rdev));
         if major == 189 {
             let (bus, dev) = (minor / 128 + 1, minor % 128 + 1);
             return Location {
@@ -195,7 +206,36 @@ impl UsbfsDevice {
         location: Location,
         rebind_on_close: bool,
     ) -> io::Result<Self> {
+        Self::build_on(
+            Arc::new(FdIo::new(fd)?),
+            busid,
+            label,
+            location,
+            rebind_on_close,
+        )
+    }
+
+    /// Like [`UsbfsDevice::from_fd`], but the busid is chosen after the device was identified
+    /// (VID/PID/serial), so a server can keep it stable across re-enumeration.
+    pub fn from_fd_with(
+        fd: OwnedFd,
+        label: impl Into<String>,
+        choose_busid: impl FnOnce(&Identity) -> String,
+    ) -> io::Result<Self> {
+        let location = locate(std::os::fd::AsFd::as_fd(&fd));
         let io = Arc::new(FdIo::new(fd)?);
+        let identity = identify(&*io)?;
+        let busid = choose_busid(&identity);
+        Self::build_on(io, busid, label.into(), location, false)
+    }
+
+    fn build_on(
+        io: Arc<FdIo>,
+        busid: String,
+        label: String,
+        location: Location,
+        rebind_on_close: bool,
+    ) -> io::Result<Self> {
         let mut dev = Self::with_io(
             io,
             Params {
@@ -273,6 +313,15 @@ mod tests {
     #[test]
     fn missing_sysfs_is_empty_not_an_error() {
         assert!(list_devices_in(Path::new("/nonexistent/sysfs")).is_empty());
+    }
+
+    #[test]
+    fn splits_device_numbers_like_sysmacros() {
+        // /dev/bus/usb/001/002 is 189:1, /dev/bus/usb/003/007 is 189:262 (= (3-1)*128 + 6).
+        assert_eq!(split_dev((189 << 8) | 1), (189, 1));
+        let minor = 262u64;
+        let rdev = (189 << 8) | (minor & 0xff) | ((minor & !0xff) << 12);
+        assert_eq!(split_dev(rdev), (189, 262));
     }
 
     #[test]

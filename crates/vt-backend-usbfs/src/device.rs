@@ -439,6 +439,31 @@ pub struct UsbfsDevice {
     reaper: JoinHandle<()>,
 }
 
+/// What identifies a physical device across re-enumeration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub bcd_device: u16,
+    pub serial: Option<String>,
+}
+
+/// Read VID/PID and the serial string of the device behind `io`.
+pub(crate) fn identify(io: &dyn UsbIo) -> io::Result<Identity> {
+    let raw = io
+        .read_descriptors()
+        .map_err(io::Error::from_raw_os_error)?;
+    let d = desc::parse(&raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?
+        .device;
+    Ok(Identity {
+        vendor_id: d.vendor_id,
+        product_id: d.product_id,
+        bcd_device: d.bcd_device,
+        serial: read_string(io, d.serial_index),
+    })
+}
+
 /// Where the fd came from, for `DeviceInfo.path` / bus numbers.
 #[derive(Debug, Clone, Default)]
 pub struct Location {

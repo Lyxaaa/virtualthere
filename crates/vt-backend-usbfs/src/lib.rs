@@ -30,7 +30,7 @@ pub mod sys;
 #[cfg(test)]
 mod fake;
 
-pub use device::{Location, MAX_URB_BYTES, UsbfsDevice, map_urb_status};
+pub use device::{Identity, Location, MAX_URB_BYTES, UsbfsDevice, map_urb_status};
 pub use diagnose::{Report, Step, diagnose_fd, diagnose_io, errno_name};
 pub use io::{Errno, UrbPtr, UsbIo};
 pub use linux::{LinuxUsbEntry, list_devices_in, list_linux_devices, locate, parse_usbfs_path};
