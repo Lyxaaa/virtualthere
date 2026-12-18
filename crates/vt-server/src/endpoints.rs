@@ -31,7 +31,11 @@ impl EndpointMap {
                 }
                 0x05 if len >= 7 && iface_active == Some(true) => {
                     let addr = d[2];
-                    let dir = if addr & 0x80 != 0 { Direction::In } else { Direction::Out };
+                    let dir = if addr & 0x80 != 0 {
+                        Direction::In
+                    } else {
+                        Direction::Out
+                    };
                     let ty = match d[3] & 0x03 {
                         0 => TransferType::Control,
                         1 => TransferType::Isochronous,

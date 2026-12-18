@@ -33,7 +33,11 @@ pub struct EchoDevice {
 impl EchoDevice {
     /// `busid` like `"1-1"`; the device number is taken from its last component when numeric.
     pub fn new(busid: &str) -> Self {
-        let devnum = busid.rsplit('-').next().and_then(|n| n.parse().ok()).unwrap_or(1);
+        let devnum = busid
+            .rsplit('-')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1);
         let common = SimCommon::new(Spec {
             busid: busid.to_owned(),
             path: "sim/echo".into(),
@@ -45,13 +49,32 @@ impl EchoDevice {
             bcd_device: 0x0100,
             device_class: [0xff, 0x00, 0x00],
             interface_class: [0xff, 0x00, 0x00],
-            strings: ["VirtualThere".into(), "Simulated bulk echo device".into(), SERIAL.into()],
+            strings: [
+                "VirtualThere".into(),
+                "Simulated bulk echo device".into(),
+                SERIAL.into(),
+            ],
             endpoints: vec![
-                EpSpec { address: EP_OUT, attributes: 2, max_packet: 512, interval: 0 },
-                EpSpec { address: EP_IN, attributes: 2, max_packet: 512, interval: 0 },
+                EpSpec {
+                    address: EP_OUT,
+                    attributes: 2,
+                    max_packet: 512,
+                    interval: 0,
+                },
+                EpSpec {
+                    address: EP_IN,
+                    attributes: 2,
+                    max_packet: 512,
+                    interval: 0,
+                },
             ],
         });
-        Self { inner: Arc::new(Inner { common, queue: ByteQueue::new() }) }
+        Self {
+            inner: Arc::new(Inner {
+                common,
+                queue: ByteQueue::new(),
+            }),
+        }
     }
 }
 

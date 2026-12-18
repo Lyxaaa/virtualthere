@@ -25,8 +25,8 @@ use tokio::net::{TcpStream, ToSocketAddrs};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::AbortHandle;
 pub use vt_proto::mgmt::{DeviceRecord, ExportedDevice, InterfaceRecord};
-pub use vt_proto::urb::{Direction, IsoDescriptor};
 use vt_proto::urb::{self, CmdSubmit, CmdUnlink, Command, Reply};
+pub use vt_proto::urb::{Direction, IsoDescriptor};
 use vt_proto::{ProtoError, mgmt};
 
 use descriptors::{ConfigDescriptor, DeviceDescriptor, decode_string_descriptor};
@@ -107,7 +107,11 @@ pub struct UrbSpec {
 
 impl UrbSpec {
     pub fn control(setup: [u8; 8], data: Vec<u8>) -> Self {
-        let direction = if setup[0] & 0x80 != 0 { Direction::In } else { Direction::Out };
+        let direction = if setup[0] & 0x80 != 0 {
+            Direction::In
+        } else {
+            Direction::Out
+        };
         let length = if direction == Direction::In {
             u16::from_le_bytes([setup[6], setup[7]]) as u32
         } else {
@@ -173,7 +177,11 @@ pub struct Completion {
 impl Completion {
     /// `Ok(self)` when the status is 0, `Err(ClientError::Urb)` otherwise.
     pub fn ok(self) -> Result<Self, ClientError> {
-        if self.status == 0 { Ok(self) } else { Err(ClientError::Urb(self.status)) }
+        if self.status == 0 {
+            Ok(self)
+        } else {
+            Err(ClientError::Urb(self.status))
+        }
     }
 }
 
@@ -265,8 +273,13 @@ impl Device {
     where
         S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
-        mgmt::write_mgmt_request(&mut stream, &mgmt::MgmtRequest::Import { busid: busid.to_owned() })
-            .await?;
+        mgmt::write_mgmt_request(
+            &mut stream,
+            &mgmt::MgmtRequest::Import {
+                busid: busid.to_owned(),
+            },
+        )
+        .await?;
         let record = match mgmt::read_import_reply(&mut stream).await? {
             Ok(r) => r,
             Err(status) => return Err(ClientError::ImportRefused(status)),
@@ -369,7 +382,11 @@ impl Device {
     pub fn submit(&self, spec: UrbSpec) -> Result<Submitted, ClientError> {
         let seqnum = self.shared.seq();
         let is_in = spec.direction == Direction::In;
-        let length = if is_in { spec.length } else { spec.data.len() as u32 };
+        let length = if is_in {
+            spec.length
+        } else {
+            spec.data.len() as u32
+        };
         let frame = urb::encode_command(&Command::Submit(CmdSubmit {
             seqnum,
             devid: self.shared.devid,
@@ -421,7 +438,8 @@ impl Device {
             if t.closed {
                 return Err(ClientError::Closed);
             }
-            t.unlinks.insert(unlink_seq, UnlinkWait { target: seqnum, tx });
+            t.unlinks
+                .insert(unlink_seq, UnlinkWait { target: seqnum, tx });
         }
         if self.shared.writer.send(frame).is_err() {
             lock(&self.shared.table).unlinks.remove(&unlink_seq);
@@ -434,7 +452,11 @@ impl Device {
 
     /// Control IN transfer; returns the data stage.
     pub async fn control_in(&self, setup: [u8; 8]) -> Result<Vec<u8>, ClientError> {
-        Ok(self.transfer(UrbSpec::control(setup, Vec::new())).await?.ok()?.data)
+        Ok(self
+            .transfer(UrbSpec::control(setup, Vec::new()))
+            .await?
+            .ok()?
+            .data)
     }
 
     /// Control OUT transfer with an optional data stage.
@@ -475,7 +497,9 @@ impl Device {
     pub async fn get_config_descriptor_raw(&self, index: u8) -> Result<Vec<u8>, ClientError> {
         let head = self.get_descriptor(2, index, 0, 9).await?;
         if head.len() < 9 || head[1] != 2 {
-            return Err(ClientError::BadDescriptor("configuration descriptor header"));
+            return Err(ClientError::BadDescriptor(
+                "configuration descriptor header",
+            ));
         }
         let total = u16::from_le_bytes([head[2], head[3]]).max(9);
         let full = self.get_descriptor(2, index, 0, total).await?;
@@ -497,7 +521,12 @@ impl Device {
             return Err(ClientError::BadDescriptor("LANGID descriptor"));
         }
         let len = (raw[0] as usize).min(raw.len());
-        Ok(raw[2.min(len)..len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+        Ok(raw[2.min(len)..len]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
+            .collect())
     }
 
     /// String descriptor `index` in `langid`.
@@ -508,32 +537,44 @@ impl Device {
 
     /// SET_CONFIGURATION. The server intercepts this and applies it to the real device.
     pub async fn set_configuration(&self, value: u8) -> Result<(), ClientError> {
-        self.control_out([0x00, 0x09, value, 0, 0, 0, 0, 0], Vec::new()).await
+        self.control_out([0x00, 0x09, value, 0, 0, 0, 0, 0], Vec::new())
+            .await
     }
 
     /// SET_INTERFACE.
     pub async fn set_interface(&self, interface: u8, alt: u8) -> Result<(), ClientError> {
-        self.control_out([0x01, 0x0b, alt, 0, interface, 0, 0, 0], Vec::new()).await
+        self.control_out([0x01, 0x0b, alt, 0, interface, 0, 0, 0], Vec::new())
+            .await
     }
 
     /// CLEAR_FEATURE(ENDPOINT_HALT) on `endpoint_address` (direction bit included).
     pub async fn clear_halt(&self, endpoint_address: u8) -> Result<(), ClientError> {
-        self.control_out([0x02, 0x01, 0, 0, endpoint_address, 0, 0, 0], Vec::new()).await
+        self.control_out([0x02, 0x01, 0, 0, endpoint_address, 0, 0, 0], Vec::new())
+            .await
     }
 
     /// The virtual-hub port reset a Linux/Windows client sends: SET_FEATURE(PORT_RESET) with
     /// `bmRequestType = 0x23`.
     pub async fn port_reset(&self) -> Result<(), ClientError> {
-        self.control_out([0x23, 0x03, 4, 0, 1, 0, 0, 0], Vec::new()).await
+        self.control_out([0x23, 0x03, 4, 0, 1, 0, 0, 0], Vec::new())
+            .await
     }
 
     /// OUT transfer on endpoint `endpoint` (number); returns the bytes the device accepted.
     pub async fn transfer_out(&self, endpoint: u8, data: Vec<u8>) -> Result<u32, ClientError> {
-        Ok(self.transfer(UrbSpec::output(endpoint, data)).await?.ok()?.actual_length)
+        Ok(self
+            .transfer(UrbSpec::output(endpoint, data))
+            .await?
+            .ok()?
+            .actual_length)
     }
 
     /// IN transfer of up to `length` bytes on endpoint `endpoint` (number).
     pub async fn transfer_in(&self, endpoint: u8, length: u32) -> Result<Vec<u8>, ClientError> {
-        Ok(self.transfer(UrbSpec::input(endpoint, length)).await?.ok()?.data)
+        Ok(self
+            .transfer(UrbSpec::input(endpoint, length))
+            .await?
+            .ok()?
+            .data)
     }
 }

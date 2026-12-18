@@ -148,7 +148,10 @@ impl ConfigDescriptor {
 
     /// Endpoints of alternate setting 0 of every interface.
     pub fn default_endpoints(&self) -> impl Iterator<Item = &EndpointDescriptor> {
-        self.interfaces.iter().filter(|i| i.alternate_setting == 0).flat_map(|i| &i.endpoints)
+        self.interfaces
+            .iter()
+            .filter(|i| i.alternate_setting == 0)
+            .flat_map(|i| &i.endpoints)
     }
 }
 
@@ -161,7 +164,12 @@ pub fn decode_string_descriptor(b: &[u8]) -> Option<String> {
     if len < 2 {
         return None;
     }
-    let units: Vec<u16> = b[2..len].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let units: Vec<u16> = b[2..len]
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| u16::from_le_bytes(*c))
+        .collect();
     Some(String::from_utf16_lossy(&units))
 }
 
@@ -188,7 +196,10 @@ mod tests {
 
     #[test]
     fn decodes_strings() {
-        assert_eq!(decode_string_descriptor(&[8, 3, b'a', 0, b'b', 0, 0xe9, 0]), Some("abé".into()));
+        assert_eq!(
+            decode_string_descriptor(&[8, 3, b'a', 0, b'b', 0, 0xe9, 0]),
+            Some("abé".into())
+        );
         assert_eq!(decode_string_descriptor(&[3, 3, 0]), Some(String::new()));
         assert_eq!(decode_string_descriptor(&[2]), None);
     }

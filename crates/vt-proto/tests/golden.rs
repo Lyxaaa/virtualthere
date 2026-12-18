@@ -3,12 +3,12 @@
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use vt_proto::mgmt::*;
 use vt_proto::urb::*;
-use vt_proto::{ProtoError, MAX_ISO_PACKETS, MAX_TRANSFER_BUFFER};
+use vt_proto::{MAX_ISO_PACKETS, MAX_TRANSFER_BUFFER, ProtoError};
 
 /// "01 11 80 05" style hex, whitespace ignored.
 fn hex(s: &str) -> Vec<u8> {
     let digits: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    assert!(digits.len() % 2 == 0, "odd hex length");
+    assert!(digits.len().is_multiple_of(2), "odd hex length");
     digits
         .chunks(2)
         .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap(), 16).unwrap())
@@ -38,27 +38,43 @@ async fn devlist_request_golden() {
     let golden = hex("0111 8005 00000000");
     assert_eq!(encode_mgmt_request(&MgmtRequest::DevList), golden);
     let mut r = &golden[..];
-    assert_eq!(read_mgmt_request(&mut r).await.unwrap(), MgmtRequest::DevList);
+    assert_eq!(
+        read_mgmt_request(&mut r).await.unwrap(),
+        MgmtRequest::DevList
+    );
 }
 
 #[tokio::test]
 async fn import_request_golden() {
     let golden = cat(&[&hex("0111 8003 00000000"), &padded("1-2", 32)]);
     assert_eq!(golden.len(), 40);
-    assert_eq!(encode_mgmt_request(&MgmtRequest::Import { busid: "1-2".into() }), golden);
+    assert_eq!(
+        encode_mgmt_request(&MgmtRequest::Import {
+            busid: "1-2".into()
+        }),
+        golden
+    );
     let mut r = &golden[..];
     assert_eq!(
         read_mgmt_request(&mut r).await.unwrap(),
-        MgmtRequest::Import { busid: "1-2".into() }
+        MgmtRequest::Import {
+            busid: "1-2".into()
+        }
     );
 }
 
 #[tokio::test]
 async fn management_rejects_bad_version_and_unknown_opcode() {
     let mut r = &hex("0110 8005 00000000")[..];
-    assert!(matches!(read_mgmt_request(&mut r).await, Err(ProtoError::BadVersion(0x0110))));
+    assert!(matches!(
+        read_mgmt_request(&mut r).await,
+        Err(ProtoError::BadVersion(0x0110))
+    ));
     let mut r = &hex("0111 8006 00000000")[..];
-    assert!(matches!(read_mgmt_request(&mut r).await, Err(ProtoError::UnknownCommand(0x8006))));
+    assert!(matches!(
+        read_mgmt_request(&mut r).await,
+        Err(ProtoError::UnknownCommand(0x8006))
+    ));
 }
 
 /// One 312-byte device record, laid out by hand.
@@ -94,14 +110,53 @@ fn record(
 }
 
 fn devlist_fixture() -> (Vec<u8>, Vec<ExportedDevice>) {
-    let rec_a = record("/sys/devices/pci0000:00/usb1/1-1", "1-1", 1, 2, 3, 0x045e, 0x02fe, 0x0100, [0xff, 0xff, 0xff], 1, 1, 2);
-    let rec_b = record("sim/none", "1-2", 1, 3, 2, 0x1209, 0x0001, 0x0200, [0, 0, 0], 0, 1, 0);
-    let rec_c = record("/dev/bus/usb/001/005", "1-3", 1, 5, 5, 0x1234, 0xabcd, 0x0310, [0xef, 0x02, 0x01], 1, 2, 3);
+    let rec_a = record(
+        "/sys/devices/pci0000:00/usb1/1-1",
+        "1-1",
+        1,
+        2,
+        3,
+        0x045e,
+        0x02fe,
+        0x0100,
+        [0xff, 0xff, 0xff],
+        1,
+        1,
+        2,
+    );
+    let rec_b = record(
+        "sim/none",
+        "1-2",
+        1,
+        3,
+        2,
+        0x1209,
+        0x0001,
+        0x0200,
+        [0, 0, 0],
+        0,
+        1,
+        0,
+    );
+    let rec_c = record(
+        "/dev/bus/usb/001/005",
+        "1-3",
+        1,
+        5,
+        5,
+        0x1234,
+        0xabcd,
+        0x0310,
+        [0xef, 0x02, 0x01],
+        1,
+        2,
+        3,
+    );
     let golden = cat(&[
         &hex("0111 0005 00000000 00000003"),
         &rec_a,
         &hex("ff ff ff 00  03 01 01 00"), // 2 interface records
-        &rec_b,                            // 0 interface records
+        &rec_b,                           // 0 interface records
         &rec_c,
         &hex("01 01 01 00  0e 02 00 00  ff 00 00 00"), // 3 interface records
     ]);
@@ -124,8 +179,16 @@ fn devlist_fixture() -> (Vec<u8>, Vec<ExportedDevice>) {
                 num_interfaces: 2,
             },
             interfaces: vec![
-                InterfaceRecord { class: 0xff, subclass: 0xff, protocol: 0xff },
-                InterfaceRecord { class: 3, subclass: 1, protocol: 1 },
+                InterfaceRecord {
+                    class: 0xff,
+                    subclass: 0xff,
+                    protocol: 0xff,
+                },
+                InterfaceRecord {
+                    class: 3,
+                    subclass: 1,
+                    protocol: 1,
+                },
             ],
         },
         ExportedDevice {
@@ -165,9 +228,21 @@ fn devlist_fixture() -> (Vec<u8>, Vec<ExportedDevice>) {
                 num_interfaces: 3,
             },
             interfaces: vec![
-                InterfaceRecord { class: 1, subclass: 1, protocol: 1 },
-                InterfaceRecord { class: 0x0e, subclass: 2, protocol: 0 },
-                InterfaceRecord { class: 0xff, subclass: 0, protocol: 0 },
+                InterfaceRecord {
+                    class: 1,
+                    subclass: 1,
+                    protocol: 1,
+                },
+                InterfaceRecord {
+                    class: 0x0e,
+                    subclass: 2,
+                    protocol: 0,
+                },
+                InterfaceRecord {
+                    class: 0xff,
+                    subclass: 0,
+                    protocol: 0,
+                },
             ],
         },
     ];
@@ -177,7 +252,7 @@ fn devlist_fixture() -> (Vec<u8>, Vec<ExportedDevice>) {
 #[tokio::test]
 async fn devlist_reply_golden_with_variable_interface_records() {
     let (golden, devices) = devlist_fixture();
-    assert_eq!(golden.len(), 12 + 3 * 312 + 4 * (2 + 0 + 3));
+    assert_eq!(golden.len(), 12 + 3 * 312 + 4 * (2 + 3));
     assert_eq!(encode_devlist_reply(&devices), golden);
 
     let mut r = &golden[..];
@@ -197,9 +272,15 @@ async fn devlist_reply_empty() {
 #[tokio::test]
 async fn devlist_reply_rejects_absurd_count_and_remote_status() {
     let mut r = &hex("0111 0005 00000000 ffffffff")[..];
-    assert!(matches!(read_devlist_reply(&mut r).await, Err(ProtoError::TooLarge { .. })));
+    assert!(matches!(
+        read_devlist_reply(&mut r).await,
+        Err(ProtoError::TooLarge { .. })
+    ));
     let mut r = &hex("0111 0005 00000001")[..];
-    assert!(matches!(read_devlist_reply(&mut r).await, Err(ProtoError::Remote(1))));
+    assert!(matches!(
+        read_devlist_reply(&mut r).await,
+        Err(ProtoError::Remote(1))
+    ));
 }
 
 #[tokio::test]
@@ -215,7 +296,20 @@ async fn devlist_reply_truncated_in_interface_record_is_eof() {
 async fn import_reply_success_golden_has_no_interface_records() {
     let golden = cat(&[
         &hex("0111 0003 00000000"),
-        &record("sim/echo", "1-1", 1, 1, 3, 0x1209, 0x0001, 0x0100, [0xff, 0, 0], 1, 1, 1),
+        &record(
+            "sim/echo",
+            "1-1",
+            1,
+            1,
+            3,
+            0x1209,
+            0x0001,
+            0x0100,
+            [0xff, 0, 0],
+            1,
+            1,
+            1,
+        ),
     ]);
     assert_eq!(golden.len(), 8 + 312);
     let dev = DeviceRecord {
@@ -255,11 +349,9 @@ async fn failed_import_reply_is_header_only() {
 // ---------------------------------------------------------------- URB phase
 
 fn get_device_descriptor_submit() -> (Vec<u8>, CmdSubmit) {
-    let golden = hex(
-        "00000001 00000007 00010002 00000001 00000000 \
+    let golden = hex("00000001 00000007 00010002 00000001 00000000 \
          00000000 00000012 00000000 ffffffff 00000000 \
-         80 06 00 01 00 00 12 00",
-    );
+         80 06 00 01 00 00 12 00");
     let cmd = CmdSubmit {
         seqnum: 7,
         devid: 0x0001_0002,
@@ -280,18 +372,19 @@ fn get_device_descriptor_submit() -> (Vec<u8>, CmdSubmit) {
 async fn cmd_submit_in_control_golden() {
     let (golden, cmd) = get_device_descriptor_submit();
     assert_eq!(golden.len(), URB_HEADER_LEN);
-    assert_eq!(encode_command(&Command::Submit(cmd.clone())).unwrap(), golden);
+    assert_eq!(
+        encode_command(&Command::Submit(cmd.clone())).unwrap(),
+        golden
+    );
     assert_eq!(parse_cmd(&golden).await.unwrap(), Command::Submit(cmd));
 }
 
 #[tokio::test]
 async fn cmd_submit_out_with_payload_golden() {
     let golden = cat(&[
-        &hex(
-            "00000001 00000008 00010002 00000000 00000001 \
+        &hex("00000001 00000008 00010002 00000000 00000001 \
              00000040 00000005 00000000 ffffffff 00000000 \
-             00 00 00 00 00 00 00 00",
-        ),
+             00 00 00 00 00 00 00 00"),
         b"hello",
     ]);
     let cmd = CmdSubmit {
@@ -307,7 +400,10 @@ async fn cmd_submit_out_with_payload_golden() {
         data: b"hello".to_vec(),
         iso: vec![],
     };
-    assert_eq!(encode_command(&Command::Submit(cmd.clone())).unwrap(), golden);
+    assert_eq!(
+        encode_command(&Command::Submit(cmd.clone())).unwrap(),
+        golden
+    );
     assert_eq!(parse_cmd(&golden).await.unwrap(), Command::Submit(cmd));
 }
 
@@ -315,11 +411,9 @@ async fn cmd_submit_out_with_payload_golden() {
 async fn cmd_submit_iso_out_golden() {
     // 2 ISO packets in an 8-byte buffer; payload first, then the descriptors.
     let golden = cat(&[
-        &hex(
-            "00000001 00000009 00010002 00000000 00000003 \
+        &hex("00000001 00000009 00010002 00000000 00000003 \
              00000000 00000008 0000002a 00000002 00000001 \
-             00 00 00 00 00 00 00 00",
-        ),
+             00 00 00 00 00 00 00 00"),
         &hex("0102030405060708"),
         &hex("00000000 00000004 00000000 00000000"),
         &hex("00000004 00000004 00000000 00000000"),
@@ -336,21 +430,32 @@ async fn cmd_submit_iso_out_golden() {
         setup: [0; 8],
         data: vec![1, 2, 3, 4, 5, 6, 7, 8],
         iso: vec![
-            IsoDescriptor { offset: 0, length: 4, actual_length: 0, status: 0 },
-            IsoDescriptor { offset: 4, length: 4, actual_length: 0, status: 0 },
+            IsoDescriptor {
+                offset: 0,
+                length: 4,
+                actual_length: 0,
+                status: 0,
+            },
+            IsoDescriptor {
+                offset: 4,
+                length: 4,
+                actual_length: 0,
+                status: 0,
+            },
         ],
     };
-    assert_eq!(encode_command(&Command::Submit(cmd.clone())).unwrap(), golden);
+    assert_eq!(
+        encode_command(&Command::Submit(cmd.clone())).unwrap(),
+        golden
+    );
     assert_eq!(parse_cmd(&golden).await.unwrap(), Command::Submit(cmd));
 }
 
 #[tokio::test]
 async fn cmd_unlink_golden() {
-    let golden = hex(
-        "00000002 0000000a 00010002 00000000 00000000 \
+    let golden = hex("00000002 0000000a 00010002 00000000 00000000 \
          00000007 \
-         00000000 00000000 00000000 00000000 00000000 00000000",
-    );
+         00000000 00000000 00000000 00000000 00000000 00000000");
     assert_eq!(golden.len(), URB_HEADER_LEN);
     let cmd = CmdUnlink {
         seqnum: 10,
@@ -359,62 +464,79 @@ async fn cmd_unlink_golden() {
         ep: 0,
         unlink_seqnum: 7,
     };
-    assert_eq!(encode_command(&Command::Unlink(cmd.clone())).unwrap(), golden);
+    assert_eq!(
+        encode_command(&Command::Unlink(cmd.clone())).unwrap(),
+        golden
+    );
     assert_eq!(parse_cmd(&golden).await.unwrap(), Command::Unlink(cmd));
 }
 
 #[tokio::test]
 async fn ret_submit_in_golden() {
     let golden = cat(&[
-        &hex(
-            "00000003 00000007 00000000 00000000 00000000 \
+        &hex("00000003 00000007 00000000 00000000 00000000 \
              00000000 00000004 00000000 ffffffff 00000000 \
-             00 00 00 00 00 00 00 00",
-        ),
+             00 00 00 00 00 00 00 00"),
         &hex("12 01 00 02"),
     ]);
-    let ret = RetSubmit { seqnum: 7, actual_length: 4, data: vec![0x12, 1, 0, 2], ..Default::default() };
+    let ret = RetSubmit {
+        seqnum: 7,
+        actual_length: 4,
+        data: vec![0x12, 1, 0, 2],
+        ..Default::default()
+    };
     assert_eq!(encode_reply(&Reply::Submit(ret.clone())).unwrap(), golden);
     let mut r = &golden[..];
-    assert_eq!(read_reply(&mut r, |seq| seq == 7).await.unwrap(), Reply::Submit(ret));
+    assert_eq!(
+        read_reply(&mut r, |seq| seq == 7).await.unwrap(),
+        Reply::Submit(ret)
+    );
     assert!(r.is_empty());
 }
 
 #[tokio::test]
 async fn ret_submit_out_has_no_payload_and_reader_honours_has_payload() {
     // OUT completion: actual_length = 5 bytes written, nothing follows.
-    let golden = hex(
-        "00000003 00000008 00000000 00000000 00000000 \
+    let golden = hex("00000003 00000008 00000000 00000000 00000000 \
          00000000 00000005 00000000 ffffffff 00000000 \
-         00 00 00 00 00 00 00 00",
-    );
-    let ret = RetSubmit { seqnum: 8, actual_length: 5, ..Default::default() };
+         00 00 00 00 00 00 00 00");
+    let ret = RetSubmit {
+        seqnum: 8,
+        actual_length: 5,
+        ..Default::default()
+    };
     assert_eq!(encode_reply(&Reply::Submit(ret.clone())).unwrap(), golden);
     let mut r = &golden[..];
-    assert_eq!(read_reply(&mut r, |_| false).await.unwrap(), Reply::Submit(ret));
+    assert_eq!(
+        read_reply(&mut r, |_| false).await.unwrap(),
+        Reply::Submit(ret)
+    );
 }
 
 #[tokio::test]
 async fn ret_submit_error_status_negative_epipe() {
-    let golden = hex(
-        "00000003 0000000b 00000000 00000000 00000000 \
+    let golden = hex("00000003 0000000b 00000000 00000000 00000000 \
          ffffffe0 00000000 00000000 ffffffff 00000000 \
-         00 00 00 00 00 00 00 00",
-    );
-    let ret = RetSubmit { seqnum: 11, status: -32, ..Default::default() };
+         00 00 00 00 00 00 00 00");
+    let ret = RetSubmit {
+        seqnum: 11,
+        status: -32,
+        ..Default::default()
+    };
     assert_eq!(encode_reply(&Reply::Submit(ret.clone())).unwrap(), golden);
     let mut r = &golden[..];
-    assert_eq!(read_reply(&mut r, |_| true).await.unwrap(), Reply::Submit(ret));
+    assert_eq!(
+        read_reply(&mut r, |_| true).await.unwrap(),
+        Reply::Submit(ret)
+    );
 }
 
 #[tokio::test]
 async fn ret_submit_iso_in_golden() {
     let golden = cat(&[
-        &hex(
-            "00000003 0000000c 00000000 00000000 00000000 \
+        &hex("00000003 0000000c 00000000 00000000 00000000 \
              00000000 00000006 00000064 00000002 00000001 \
-             00 00 00 00 00 00 00 00",
-        ),
+             00 00 00 00 00 00 00 00"),
         &hex("aa bb cc dd ee ff"), // compacted: 4 + 2 bytes
         &hex("00000000 00000004 00000004 00000000"),
         &hex("00000004 00000004 00000002 00000000"),
@@ -427,33 +549,51 @@ async fn ret_submit_iso_in_golden() {
         error_count: 1,
         data: hex("aabbccddeeff"),
         iso: vec![
-            IsoDescriptor { offset: 0, length: 4, actual_length: 4, status: 0 },
-            IsoDescriptor { offset: 4, length: 4, actual_length: 2, status: 0 },
+            IsoDescriptor {
+                offset: 0,
+                length: 4,
+                actual_length: 4,
+                status: 0,
+            },
+            IsoDescriptor {
+                offset: 4,
+                length: 4,
+                actual_length: 2,
+                status: 0,
+            },
         ],
     };
     assert_eq!(encode_reply(&Reply::Submit(ret.clone())).unwrap(), golden);
     let mut r = &golden[..];
-    assert_eq!(read_reply(&mut r, |_| true).await.unwrap(), Reply::Submit(ret));
+    assert_eq!(
+        read_reply(&mut r, |_| true).await.unwrap(),
+        Reply::Submit(ret)
+    );
 }
 
 #[tokio::test]
 async fn ret_unlink_golden_econnreset_and_zero() {
-    let reset = hex(
-        "00000004 0000000a 00000000 00000000 00000000 \
+    let reset = hex("00000004 0000000a 00000000 00000000 00000000 \
          ffffff98 \
-         00000000 00000000 00000000 00000000 00000000 00000000",
-    );
+         00000000 00000000 00000000 00000000 00000000 00000000");
     assert_eq!(reset.len(), URB_HEADER_LEN);
-    let ret = RetUnlink { seqnum: 10, status: -104 };
+    let ret = RetUnlink {
+        seqnum: 10,
+        status: -104,
+    };
     assert_eq!(encode_reply(&Reply::Unlink(ret)).unwrap(), reset);
     let mut r = &reset[..];
-    assert_eq!(read_reply(&mut r, |_| false).await.unwrap(), Reply::Unlink(ret));
-
-    let zero = hex(
-        "00000004 0000000b 00000000 00000000 00000000 00000000 \
-         00000000 00000000 00000000 00000000 00000000 00000000",
+    assert_eq!(
+        read_reply(&mut r, |_| false).await.unwrap(),
+        Reply::Unlink(ret)
     );
-    let ret = RetUnlink { seqnum: 11, status: 0 };
+
+    let zero = hex("00000004 0000000b 00000000 00000000 00000000 00000000 \
+         00000000 00000000 00000000 00000000 00000000 00000000");
+    let ret = RetUnlink {
+        seqnum: 11,
+        status: 0,
+    };
     assert_eq!(encode_reply(&Reply::Unlink(ret)).unwrap(), zero);
 }
 
@@ -476,12 +616,22 @@ fn submit_header(dir: u32, ep: u32, buf_len: u32, packets: u32) -> Vec<u8> {
 async fn transfer_buffer_is_capped_at_16_mib() {
     let max = MAX_TRANSFER_BUFFER as u32;
     // exactly at the cap an IN request is fine (no payload follows)
-    assert!(parse_cmd(&submit_header(1, 1, max, 0xffff_ffff)).await.is_ok());
+    assert!(
+        parse_cmd(&submit_header(1, 1, max, 0xffff_ffff))
+            .await
+            .is_ok()
+    );
     // one byte over is refused before any payload is read
     let over = submit_header(0, 1, max + 1, 0xffff_ffff);
-    assert!(matches!(parse_cmd(&over).await, Err(ProtoError::TooLarge { .. })));
+    assert!(matches!(
+        parse_cmd(&over).await,
+        Err(ProtoError::TooLarge { .. })
+    ));
     let huge = submit_header(1, 1, 0x7fff_ffff, 0xffff_ffff);
-    assert!(matches!(parse_cmd(&huge).await, Err(ProtoError::TooLarge { .. })));
+    assert!(matches!(
+        parse_cmd(&huge).await,
+        Err(ProtoError::TooLarge { .. })
+    ));
     // negative length (sign bit set)
     let neg = submit_header(1, 1, 0x8000_0000, 0xffff_ffff);
     assert!(matches!(parse_cmd(&neg).await, Err(ProtoError::Invalid(_))));
@@ -501,7 +651,10 @@ async fn iso_packet_count_is_capped_at_1024() {
         other => panic!("{other:?}"),
     }
     let over = submit_header(1, 1, 1024, MAX_ISO_PACKETS as u32 + 1);
-    assert!(matches!(parse_cmd(&over).await, Err(ProtoError::TooLarge { .. })));
+    assert!(matches!(
+        parse_cmd(&over).await,
+        Err(ProtoError::TooLarge { .. })
+    ));
     // negative packet count other than -1
     let neg = submit_header(1, 1, 8, 0xffff_fffe);
     assert!(matches!(parse_cmd(&neg).await, Err(ProtoError::Invalid(_))));
@@ -516,11 +669,20 @@ async fn iso_descriptor_outside_buffer_is_rejected() {
 
 #[tokio::test]
 async fn bad_fields_are_rejected() {
-    assert!(matches!(parse_cmd(&submit_header(2, 1, 0, 0xffff_ffff)).await, Err(ProtoError::Invalid(_))));
-    assert!(matches!(parse_cmd(&submit_header(1, 16, 0, 0xffff_ffff)).await, Err(ProtoError::Invalid(_))));
+    assert!(matches!(
+        parse_cmd(&submit_header(2, 1, 0, 0xffff_ffff)).await,
+        Err(ProtoError::Invalid(_))
+    ));
+    assert!(matches!(
+        parse_cmd(&submit_header(1, 16, 0, 0xffff_ffff)).await,
+        Err(ProtoError::Invalid(_))
+    ));
     let mut unknown = submit_header(1, 1, 0, 0xffff_ffff);
     unknown[3] = 9;
-    assert!(matches!(parse_cmd(&unknown).await, Err(ProtoError::UnknownCommand(9))));
+    assert!(matches!(
+        parse_cmd(&unknown).await,
+        Err(ProtoError::UnknownCommand(9))
+    ));
 }
 
 #[tokio::test]
@@ -539,11 +701,9 @@ async fn encoder_enforces_the_same_bounds() {
 #[tokio::test]
 async fn truncated_streams_are_eof_not_panics() {
     let golden = cat(&[
-        &hex(
-            "00000001 00000008 00010002 00000000 00000001 \
+        &hex("00000001 00000008 00010002 00000000 00000001 \
              00000000 00000005 00000000 ffffffff 00000000 \
-             00 00 00 00 00 00 00 00",
-        ),
+             00 00 00 00 00 00 00 00"),
         b"hello",
     ]);
     for cut in 0..golden.len() {
@@ -560,14 +720,14 @@ async fn fragmented_delivery_one_byte_at_a_time() {
     let (mut tx, mut rx) = tokio::io::duplex(8);
     let (golden, cmd) = {
         let bytes = cat(&[
-            &hex(
-                "00000001 00000008 00010002 00000000 00000001 \
+            &hex("00000001 00000008 00010002 00000000 00000001 \
                  00000000 00000005 00000000 ffffffff 00000000 \
-                 00 00 00 00 00 00 00 00",
-            ),
+                 00 00 00 00 00 00 00 00"),
             b"hello",
         ]);
-        let Command::Submit(c) = parse_cmd(&bytes).await.unwrap() else { unreachable!() };
+        let Command::Submit(c) = parse_cmd(&bytes).await.unwrap() else {
+            unreachable!()
+        };
         (bytes, c)
     };
     let writer = tokio::spawn(async move {
@@ -585,18 +745,20 @@ async fn fragmented_delivery_one_byte_at_a_time() {
 
 #[tokio::test]
 async fn reply_reader_bounds_actual_length() {
-    let big = hex(
-        "00000003 00000001 00000000 00000000 00000000 \
+    let big = hex("00000003 00000001 00000000 00000000 00000000 \
          00000000 01000001 00000000 ffffffff 00000000 \
-         00 00 00 00 00 00 00 00",
-    );
+         00 00 00 00 00 00 00 00");
     let mut r = &big[..];
-    assert!(matches!(read_reply(&mut r, |_| true).await, Err(ProtoError::TooLarge { .. })));
-    let neg = hex(
-        "00000003 00000001 00000000 00000000 00000000 \
+    assert!(matches!(
+        read_reply(&mut r, |_| true).await,
+        Err(ProtoError::TooLarge { .. })
+    ));
+    let neg = hex("00000003 00000001 00000000 00000000 00000000 \
          00000000 ffffffff 00000000 ffffffff 00000000 \
-         00 00 00 00 00 00 00 00",
-    );
+         00 00 00 00 00 00 00 00");
     let mut r = &neg[..];
-    assert!(matches!(read_reply(&mut r, |_| true).await, Err(ProtoError::Invalid(_))));
+    assert!(matches!(
+        read_reply(&mut r, |_| true).await,
+        Err(ProtoError::Invalid(_))
+    ));
 }

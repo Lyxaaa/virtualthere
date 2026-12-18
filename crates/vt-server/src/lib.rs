@@ -30,7 +30,10 @@ pub struct ServerConfig {
 
 impl Default for ServerConfig {
     fn default() -> Self {
-        Self { listen: SocketAddr::from(([0, 0, 0, 0], 3240)), allow: Vec::new() }
+        Self {
+            listen: SocketAddr::from(([0, 0, 0, 0], 3240)),
+            allow: Vec::new(),
+        }
     }
 }
 
@@ -75,7 +78,9 @@ impl Default for Registry {
 impl Registry {
     /// A registry with no devices. [`Server::new`] creates one; this is for embedding and tests.
     pub fn new() -> Self {
-        Self { inner: Arc::new(registry::Inner::new()) }
+        Self {
+            inner: Arc::new(registry::Inner::new()),
+        }
     }
 
     /// Export a device. If a client is attached to a removed device, its session ends.
@@ -90,7 +95,13 @@ impl Registry {
             if devices.contains_key(&busid) {
                 return Err(RegistryError::DuplicateBusid(busid));
             }
-            devices.insert(busid, registry::Entry { device, session: None });
+            devices.insert(
+                busid,
+                registry::Entry {
+                    device,
+                    session: None,
+                },
+            );
         }
         self.inner.emit(ServerEvent::DeviceAdded(info));
         Ok(())
@@ -104,7 +115,9 @@ impl Registry {
                 if let Some(session) = entry.session {
                     session.cancel.cancel();
                 }
-                self.inner.emit(ServerEvent::DeviceRemoved { busid: busid.to_owned() });
+                self.inner.emit(ServerEvent::DeviceRemoved {
+                    busid: busid.to_owned(),
+                });
                 true
             }
             None => false,
@@ -138,7 +151,10 @@ pub struct Server {
 
 impl Server {
     pub fn new(config: ServerConfig) -> Self {
-        Self { config, registry: Registry::new() }
+        Self {
+            config,
+            registry: Registry::new(),
+        }
     }
 
     pub fn registry(&self) -> Registry {
@@ -155,7 +171,11 @@ impl Server {
             .map_err(|e| anyhow::anyhow!("cannot listen on {}: {e}", self.config.listen))?;
         let local = listener.local_addr()?;
         self.registry.inner().emit(ServerEvent::Listening(local));
-        Ok(BoundServer { listener, allow, registry: self.registry })
+        Ok(BoundServer {
+            listener,
+            allow,
+            registry: self.registry,
+        })
     }
 
     /// Bind and serve until the returned future is dropped or an unrecoverable error occurs.
@@ -174,7 +194,9 @@ pub struct BoundServer {
 impl BoundServer {
     pub fn local_addr(&self) -> SocketAddr {
         // The socket is bound, so this cannot fail in practice.
-        self.listener.local_addr().unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)))
+        self.listener
+            .local_addr()
+            .unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)))
     }
 
     pub fn registry(&self) -> Registry {

@@ -73,8 +73,16 @@ impl Inner {
         }
         let id = self.next_session.fetch_add(1, Ordering::Relaxed);
         let cancel = self.shutdown.child_token();
-        entry.session = Some(ActiveSession { id, client, cancel: cancel.clone() });
-        Ok(Claim { id, device: entry.device.clone(), cancel })
+        entry.session = Some(ActiveSession {
+            id,
+            client,
+            cancel: cancel.clone(),
+        });
+        Ok(Claim {
+            id,
+            device: entry.device.clone(),
+            cancel,
+        })
     }
 
     /// Give the device back, but only if session `id` still holds it.

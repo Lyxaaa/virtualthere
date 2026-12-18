@@ -21,21 +21,19 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
-use vt_proto::mgmt::{
-    self, DeviceRecord, ExportedDevice, InterfaceRecord, MgmtRequest, st,
-};
+use vt_proto::MAX_ISO_PACKETS;
+use vt_proto::mgmt::{self, DeviceRecord, ExportedDevice, InterfaceRecord, MgmtRequest, st};
 use vt_proto::urb::{
     self, CmdSubmit, CmdUnlink, Command, IsoDescriptor, Reply, RetSubmit, RetUnlink,
 };
-use vt_proto::MAX_ISO_PACKETS;
 use vt_usb::{
     DeviceInfo, Direction, InterfaceInfo, IsoPacket, UrbRequest, UrbResult, UsbDevice, status,
 };
 
+use crate::Registry;
 use crate::ServerEvent;
 use crate::endpoints::EndpointMap;
 use crate::registry::{ClaimError, lock};
-use crate::Registry;
 
 /// A client has this long to send its first management request.
 const MGMT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -75,7 +73,11 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 fn interface_record(i: &InterfaceInfo) -> InterfaceRecord {
-    InterfaceRecord { class: i.class, subclass: i.subclass, protocol: i.protocol }
+    InterfaceRecord {
+        class: i.class,
+        subclass: i.subclass,
+        protocol: i.protocol,
+    }
 }
 
 fn devlist(registry: &Registry) -> Vec<ExportedDevice> {
@@ -94,18 +96,18 @@ pub(crate) async fn serve_connection<S>(registry: Registry, mut stream: S, peer:
 where
     S: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let request = match tokio::time::timeout(MGMT_TIMEOUT, mgmt::read_mgmt_request(&mut stream)).await
-    {
-        Ok(Ok(r)) => r,
-        Ok(Err(e)) => {
-            tracing::debug!(%peer, "bad management request: {e}");
-            return;
-        }
-        Err(_) => {
-            tracing::debug!(%peer, "no management request within {MGMT_TIMEOUT:?}");
-            return;
-        }
-    };
+    let request =
+        match tokio::time::timeout(MGMT_TIMEOUT, mgmt::read_mgmt_request(&mut stream)).await {
+            Ok(Ok(r)) => r,
+            Ok(Err(e)) => {
+                tracing::debug!(%peer, "bad management request: {e}");
+                return;
+            }
+            Err(_) => {
+                tracing::debug!(%peer, "no management request within {MGMT_TIMEOUT:?}");
+                return;
+            }
+        };
 
     match request {
         MgmtRequest::DevList => {
@@ -128,7 +130,11 @@ where
     let claim = match inner.claim(&busid, peer) {
         Ok(c) => c,
         Err(e) => {
-            let code = if e == ClaimError::Busy { st::DEV_BUSY } else { st::NODEV };
+            let code = if e == ClaimError::Busy {
+                st::DEV_BUSY
+            } else {
+                st::NODEV
+            };
             tracing::info!(%peer, %busid, "import refused: {e:?}");
             let _ = mgmt::write_import_reply(&mut stream, &Err(code)).await;
             let _ = stream.shutdown().await;
@@ -155,14 +161,27 @@ where
     }
 
     tracing::info!(%peer, %busid, devid = format_args!("{devid:#010x}"), "device imported");
-    inner.emit(ServerEvent::Attached { busid: busid.clone(), client: peer });
+    inner.emit(ServerEvent::Attached {
+        busid: busid.clone(),
+        client: peer,
+    });
 
-    urb_phase(stream, claim.device.clone(), devid, claim.cancel.clone(), peer).await;
+    urb_phase(
+        stream,
+        claim.device.clone(),
+        devid,
+        claim.cancel.clone(),
+        peer,
+    )
+    .await;
 
     // Close first, release second: the device can only be imported again once it is closed.
     claim.device.close().await;
     inner.release(&busid, claim.id);
-    inner.emit(ServerEvent::Detached { busid: busid.clone(), client: peer });
+    inner.emit(ServerEvent::Detached {
+        busid: busid.clone(),
+        client: peer,
+    });
     tracing::info!(%peer, %busid, "device released");
 }
 
@@ -297,7 +316,10 @@ fn classify_special(setup: &[u8; 8]) -> Option<Special> {
         // USB_RECIP_ENDPOINT, CLEAR_FEATURE, ENDPOINT_HALT
         (0x02, 0x01) if value == 0 => Some(Special::ClearHalt(index as u8)),
         // USB_RECIP_INTERFACE, SET_INTERFACE
-        (0x01, 0x0b) => Some(Special::SetInterface { interface: index as u8, alt: value as u8 }),
+        (0x01, 0x0b) => Some(Special::SetInterface {
+            interface: index as u8,
+            alt: value as u8,
+        }),
         // USB_RECIP_DEVICE, SET_CONFIGURATION
         (0x00, 0x09) => Some(Special::SetConfiguration(value as u8)),
         // USB_RT_PORT, SET_FEATURE, USB_PORT_FEAT_RESET
@@ -314,7 +336,11 @@ fn to_direction(d: urb::Direction) -> Direction {
 }
 
 fn error_reply(seqnum: u32, status: i32) -> Reply {
-    Reply::Submit(RetSubmit { seqnum, status, ..Default::default() })
+    Reply::Submit(RetSubmit {
+        seqnum,
+        status,
+        ..Default::default()
+    })
 }
 
 fn build_reply(seqnum: u32, dir: urb::Direction, requested: usize, res: UrbResult) -> Reply {
@@ -375,7 +401,11 @@ impl Session {
     /// Returns false when the session must end (protocol violation).
     fn handle_submit(self: &Arc<Self>, s: CmdSubmit) -> bool {
         if s.devid != self.devid {
-            tracing::warn!(devid = s.devid, expected = self.devid, "CMD_SUBMIT for wrong devid");
+            tracing::warn!(
+                devid = s.devid,
+                expected = self.devid,
+                "CMD_SUBMIT for wrong devid"
+            );
             return false;
         }
         let dir = to_direction(s.direction);
@@ -383,7 +413,12 @@ impl Session {
 
         let transfer_type = lock(&self.endpoints).lookup(s.ep, dir);
         let Some(transfer_type) = transfer_type else {
-            tracing::debug!(seq = s.seqnum, ep = s.ep, ?dir, "URB for endpoint not in active config");
+            tracing::debug!(
+                seq = s.seqnum,
+                ep = s.ep,
+                ?dir,
+                "URB for endpoint not in active config"
+            );
             self.enqueue(&error_reply(s.seqnum, status::STALL), 0);
             return true;
         };
@@ -404,7 +439,13 @@ impl Session {
                 tracing::warn!(seq = s.seqnum, "duplicate seqnum in flight");
                 return false;
             }
-            pending.insert(s.seqnum, Pending { cancel: cancel.clone(), cost });
+            pending.insert(
+                s.seqnum,
+                Pending {
+                    cancel: cancel.clone(),
+                    cost,
+                },
+            );
         }
 
         let seqnum = s.seqnum;
@@ -453,7 +494,11 @@ impl Session {
     /// Returns false when the session must end (protocol violation).
     fn handle_unlink(&self, u: &CmdUnlink) -> bool {
         if u.devid != self.devid {
-            tracing::warn!(devid = u.devid, expected = self.devid, "CMD_UNLINK for wrong devid");
+            tracing::warn!(
+                devid = u.devid,
+                expected = self.devid,
+                "CMD_UNLINK for wrong devid"
+            );
             return false;
         }
         let removed = lock(&self.pending).remove(&u.unlink_seqnum);
@@ -466,7 +511,13 @@ impl Session {
             // Already completed (its RET_SUBMIT was enqueued first) or never seen.
             None => 0,
         };
-        self.enqueue(&Reply::Unlink(RetUnlink { seqnum: u.seqnum, status }), 0);
+        self.enqueue(
+            &Reply::Unlink(RetUnlink {
+                seqnum: u.seqnum,
+                status,
+            }),
+            0,
+        );
         true
     }
 
@@ -529,7 +580,10 @@ mod tests {
         // SET_INTERFACE(interface 2, alt 3)
         assert_eq!(
             classify_special(&[0x01, 0x0b, 0x03, 0x00, 0x02, 0x00, 0x00, 0x00]),
-            Some(Special::SetInterface { interface: 2, alt: 3 })
+            Some(Special::SetInterface {
+                interface: 2,
+                alt: 3
+            })
         );
         // CLEAR_FEATURE(ENDPOINT_HALT) ep 0x81
         assert_eq!(
@@ -537,16 +591,25 @@ mod tests {
             Some(Special::ClearHalt(0x81))
         );
         // CLEAR_FEATURE with another feature selector is forwarded
-        assert_eq!(classify_special(&[0x02, 0x01, 0x01, 0x00, 0x81, 0x00, 0x00, 0x00]), None);
+        assert_eq!(
+            classify_special(&[0x02, 0x01, 0x01, 0x00, 0x81, 0x00, 0x00, 0x00]),
+            None
+        );
         // SET_FEATURE(PORT_RESET) to the (virtual) port
         assert_eq!(
             classify_special(&[0x23, 0x03, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00]),
             Some(Special::PortReset)
         );
         // SET_FEATURE(PORT_POWER) is not a reset
-        assert_eq!(classify_special(&[0x23, 0x03, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00]), None);
+        assert_eq!(
+            classify_special(&[0x23, 0x03, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00]),
+            None
+        );
         // GET_DESCRIPTOR passes through
-        assert_eq!(classify_special(&[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]), None);
+        assert_eq!(
+            classify_special(&[0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00]),
+            None
+        );
     }
 
     #[test]

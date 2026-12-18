@@ -14,7 +14,11 @@ pub enum ProtoError {
     UnknownCommand(u32),
     /// A length from the wire (or from the caller) exceeds a hard bound.
     #[error("{what} too large: {value} > {max}")]
-    TooLarge { what: &'static str, value: u64, max: u64 },
+    TooLarge {
+        what: &'static str,
+        value: u64,
+        max: u64,
+    },
     /// A field holds a value that the protocol does not allow.
     #[error("invalid {0}")]
     Invalid(&'static str),

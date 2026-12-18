@@ -19,8 +19,9 @@ use vt_usb::{
 
 // ------------------------------------------------------------------------------ test device
 
-const DEVICE_DESCRIPTOR: [u8; 18] =
-    [18, 1, 0, 2, 0xff, 0, 0, 64, 0x34, 0x12, 0x78, 0x56, 0, 1, 0, 0, 0, 1];
+const DEVICE_DESCRIPTOR: [u8; 18] = [
+    18, 1, 0, 2, 0xff, 0, 0, 64, 0x34, 0x12, 0x78, 0x56, 0, 1, 0, 0, 0, 1,
+];
 
 /// interface 0: alt 0 = interrupt IN 0x81, bulk OUT 0x02, bulk IN 0x82, bulk IN 0x83;
 ///              alt 1 = bulk IN 0x84.
@@ -112,7 +113,11 @@ impl UsbDevice for TestDevice {
             device_protocol: 0,
             configuration_value: 1,
             num_configurations: 1,
-            interfaces: vec![InterfaceInfo { class: 0xff, subclass: 0, protocol: 0 }],
+            interfaces: vec![InterfaceInfo {
+                class: 0xff,
+                subclass: 0,
+                protocol: 0,
+            }],
             label: "test".into(),
         }
     }
@@ -146,9 +151,14 @@ impl UsbDevice for TestDevice {
             let mut guard = DropGuard(probe.clone(), false);
             let result = match (urb.endpoint, urb.direction) {
                 (0, _) => {
-                    probe.log(format!("submit-control-{:02x}-{:02x}", urb.setup[0], urb.setup[1]));
+                    probe.log(format!(
+                        "submit-control-{:02x}-{:02x}",
+                        urb.setup[0], urb.setup[1]
+                    ));
                     if urb.setup[0] == 0x80 && urb.setup[1] == 6 {
-                        UrbResult::input(DEVICE_DESCRIPTOR[..(urb.length as usize).min(18)].to_vec())
+                        UrbResult::input(
+                            DEVICE_DESCRIPTOR[..(urb.length as usize).min(18)].to_vec(),
+                        )
                     } else {
                         UrbResult::output(0)
                     }
@@ -200,7 +210,8 @@ impl UsbDevice for TestDevice {
 
     fn clear_halt(&self, endpoint_address: u8) -> BoxFuture<'_, i32> {
         Box::pin(async move {
-            self.probe.log(format!("clear_halt({endpoint_address:#04x})"));
+            self.probe
+                .log(format!("clear_halt({endpoint_address:#04x})"));
             0
         })
     }
@@ -235,7 +246,11 @@ async fn start(allow: &[&str], devices: Vec<Arc<dyn UsbDevice>>) -> Harness {
     let handle = tokio::spawn(async move {
         let _ = bound.serve().await;
     });
-    Harness { addr, registry, _server: handle }
+    Harness {
+        addr,
+        registry,
+        _server: handle,
+    }
 }
 
 async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
@@ -253,7 +268,12 @@ async fn import(h: &Harness, busid: &str) -> Device {
 }
 
 fn attached(h: &Harness, busid: &str) -> Option<SocketAddr> {
-    h.registry.list().into_iter().find(|s| s.info.busid == busid).unwrap().attached_to
+    h.registry
+        .list()
+        .into_iter()
+        .find(|s| s.info.busid == busid)
+        .unwrap()
+        .attached_to
 }
 
 // ------------------------------------------------------------------------------ tests
@@ -281,7 +301,9 @@ async fn pending_interrupt_in_does_not_block_other_urbs() {
     let d = import(&h, "1-1").await;
 
     // Park several interrupt IN URBs that never complete.
-    let parked: Vec<_> = (0..4).map(|_| d.submit(UrbSpec::input(1, 64)).unwrap()).collect();
+    let parked: Vec<_> = (0..4)
+        .map(|_| d.submit(UrbSpec::input(1, 64)).unwrap())
+        .collect();
 
     // Bulk echo and control still work, promptly.
     let started = std::time::Instant::now();
@@ -291,8 +313,15 @@ async fn pending_interrupt_in_does_not_block_other_urbs() {
         assert_eq!(d.transfer_in(2, 4096).await.unwrap(), payload);
     }
     assert_eq!(d.get_device_descriptor().await.unwrap().vendor_id, 0x1234);
-    assert!(started.elapsed() < Duration::from_secs(2), "bulk traffic was delayed");
-    assert_eq!(probe.cancelled.load(Ordering::SeqCst), 0, "parked URBs must still be pending");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "bulk traffic was delayed"
+    );
+    assert_eq!(
+        probe.cancelled.load(Ordering::SeqCst),
+        0,
+        "parked URBs must still be pending"
+    );
     drop(parked);
 }
 
@@ -304,7 +333,10 @@ async fn pending_bulk_in_on_echo_device_does_not_block_out() {
     let pending = d.submit(UrbSpec::input(1, 512)).unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
     d.transfer_out(1, b"ping".to_vec()).await.unwrap();
-    let got = tokio::time::timeout(Duration::from_secs(2), pending.wait()).await.unwrap().unwrap();
+    let got = tokio::time::timeout(Duration::from_secs(2), pending.wait())
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(got.status, 0);
     assert_eq!(got.data, b"ping");
     assert_eq!(got.actual_length, 4);
@@ -319,9 +351,15 @@ async fn unlink_before_completion_cancels_and_sends_no_ret_submit() {
     let urb = d.submit(UrbSpec::input(1, 64)).unwrap();
     tokio::time::sleep(Duration::from_millis(30)).await;
     let status = d.unlink(urb.seqnum()).await.unwrap();
-    assert_eq!(status, -104, "RET_UNLINK for a pending URB must be -ECONNRESET");
+    assert_eq!(
+        status, -104,
+        "RET_UNLINK for a pending URB must be -ECONNRESET"
+    );
     assert!(matches!(urb.wait().await, Err(ClientError::Unlinked)));
-    wait_until("backend future dropped", || probe.cancelled.load(Ordering::SeqCst) == 1).await;
+    wait_until("backend future dropped", || {
+        probe.cancelled.load(Ordering::SeqCst) == 1
+    })
+    .await;
 
     // No stray RET_SUBMIT: the client treats an unknown seqnum as fatal, so a working connection
     // after a grace period proves none arrived.
@@ -336,7 +374,9 @@ async fn unlink_after_completion_returns_zero() {
     let h = start(&[], vec![dev]).await;
     let d = import(&h, "1-1").await;
 
-    let urb = d.submit(UrbSpec::control([0x80, 6, 0, 1, 0, 0, 18, 0], Vec::new())).unwrap();
+    let urb = d
+        .submit(UrbSpec::control([0x80, 6, 0, 1, 0, 0, 18, 0], Vec::new()))
+        .unwrap();
     let seq = urb.seqnum();
     let done = urb.wait().await.unwrap();
     assert_eq!(done.data.len(), 18);
@@ -359,7 +399,10 @@ async fn unlink_race_has_exactly_one_terminal_outcome() {
         spec.interval = -1;
         let urb = d.submit(spec).unwrap();
         let seq = urb.seqnum();
-        wait_until("URB reached the backend", || probe.started.load(Ordering::SeqCst) == i as usize + 1).await;
+        wait_until("URB reached the backend", || {
+            probe.started.load(Ordering::SeqCst) == i as usize + 1
+        })
+        .await;
         let release = {
             let probe = probe.clone();
             async move {
@@ -413,13 +456,20 @@ async fn second_import_refused_until_first_disconnects() {
         Err(e) => panic!("wrong error {e}"),
         Ok(_) => panic!("second import must be refused"),
     }
-    assert_eq!(probe.opens.load(Ordering::SeqCst), 1, "refused import must not open the device");
+    assert_eq!(
+        probe.opens.load(Ordering::SeqCst),
+        1,
+        "refused import must not open the device"
+    );
 
     drop(first);
     wait_until("released", || attached(&h, "1-1").is_none()).await;
     assert_eq!(probe.closes.load(Ordering::SeqCst), 1);
     let again = import(&h, "1-1").await;
-    assert_eq!(again.get_device_descriptor().await.unwrap().product_id, 0x5678);
+    assert_eq!(
+        again.get_device_descriptor().await.unwrap().product_id,
+        0x5678
+    );
 }
 
 #[tokio::test]
@@ -440,7 +490,10 @@ async fn open_failure_reports_device_error_and_frees_the_export() {
     let (dev, probe) = TestDevice::new("1-1");
     probe.open_errno.store(-16, Ordering::SeqCst);
     let h = start(&[], vec![dev]).await;
-    assert!(matches!(vt_client::import(h.addr, "1-1").await, Err(ClientError::ImportRefused(3))));
+    assert!(matches!(
+        vt_client::import(h.addr, "1-1").await,
+        Err(ClientError::ImportRefused(3))
+    ));
     assert!(attached(&h, "1-1").is_none());
     probe.open_errno.store(0, Ordering::SeqCst);
     import(&h, "1-1").await;
@@ -467,7 +520,12 @@ async fn hostile_and_truncated_input_closes_connection_without_panic() {
     expect_closed(h.addr, b"GET / HTTP/1.1\r\n\r\n", false).await;
     expect_closed(h.addr, &[0x01, 0x10, 0x80, 0x05, 0, 0, 0, 0], false).await;
     expect_closed(h.addr, &[0x01, 0x11, 0x80, 0x99, 0, 0, 0, 0], false).await;
-    expect_closed(h.addr, &[0x01, 0x11, 0x80, 0x03, 0, 0, 0, 0, b'1', b'-'], true).await;
+    expect_closed(
+        h.addr,
+        &[0x01, 0x11, 0x80, 0x03, 0, 0, 0, 0, b'1', b'-'],
+        true,
+    )
+    .await;
     expect_closed(h.addr, &[0x01, 0x11], true).await;
 
     // URB phase: import for real, then send bad frames on the imported connection
@@ -488,23 +546,51 @@ async fn hostile_and_truncated_input_closes_connection_without_panic() {
     };
     let devid = 0x0001_0007u32;
     let cases: Vec<(&str, Vec<u8>, bool)> = vec![
-        ("oversized transfer buffer", submit_header(16 * 1024 * 1024 + 1, 0xffff_ffff, 1, devid), false),
-        ("too many iso packets", submit_header(64, 1025, 1, devid), false),
-        ("unknown command", submit_header(0, 0xffff_ffff, 9, devid), false),
-        ("wrong devid", submit_header(0, 0xffff_ffff, 1, 0x0002_0002), false),
-        ("truncated header", submit_header(0, 0xffff_ffff, 1, devid)[..30].to_vec(), true),
-        ("truncated payload", {
-            let mut v = submit_header(1000, 0xffff_ffff, 1, devid);
-            v.extend([7u8; 10]);
-            v
-        }, true),
+        (
+            "oversized transfer buffer",
+            submit_header(16 * 1024 * 1024 + 1, 0xffff_ffff, 1, devid),
+            false,
+        ),
+        (
+            "too many iso packets",
+            submit_header(64, 1025, 1, devid),
+            false,
+        ),
+        (
+            "unknown command",
+            submit_header(0, 0xffff_ffff, 9, devid),
+            false,
+        ),
+        (
+            "wrong devid",
+            submit_header(0, 0xffff_ffff, 1, 0x0002_0002),
+            false,
+        ),
+        (
+            "truncated header",
+            submit_header(0, 0xffff_ffff, 1, devid)[..30].to_vec(),
+            true,
+        ),
+        (
+            "truncated payload",
+            {
+                let mut v = submit_header(1000, 0xffff_ffff, 1, devid);
+                v.extend([7u8; 10]);
+                v
+            },
+            true,
+        ),
     ];
     for (name, frame, half_close) in cases {
         let mut s = TcpStream::connect(h.addr).await.unwrap();
         s.write_all(&import_req).await.unwrap();
         let mut reply = [0u8; 8 + 312];
         s.read_exact(&mut reply).await.unwrap();
-        assert_eq!(&reply[..8], &[0x01, 0x11, 0x00, 0x03, 0, 0, 0, 0], "import ok for {name}");
+        assert_eq!(
+            &reply[..8],
+            &[0x01, 0x11, 0x00, 0x03, 0, 0, 0, 0],
+            "import ok for {name}"
+        );
         s.write_all(&frame).await.unwrap();
         if half_close {
             s.shutdown().await.unwrap();
@@ -512,9 +598,15 @@ async fn hostile_and_truncated_input_closes_connection_without_panic() {
         let mut sink = Vec::new();
         let r = tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut sink)).await;
         assert!(r.is_ok(), "server did not close the connection for: {name}");
-        wait_until("export released after hostile client", || attached(&h, "1-1").is_none()).await;
+        wait_until("export released after hostile client", || {
+            attached(&h, "1-1").is_none()
+        })
+        .await;
     }
-    assert_eq!(probe.opens.load(Ordering::SeqCst), probe.closes.load(Ordering::SeqCst));
+    assert_eq!(
+        probe.opens.load(Ordering::SeqCst),
+        probe.closes.load(Ordering::SeqCst)
+    );
 
     // the server is still healthy afterwards
     let d = import(&h, "1-1").await;
@@ -533,7 +625,12 @@ async fn intercepted_requests_reach_trait_methods_not_submit() {
     d.port_reset().await.unwrap();
     assert_eq!(
         probe.calls(),
-        ["set_configuration(1)", "set_interface(0,1)", "clear_halt(0x81)", "reset"],
+        [
+            "set_configuration(1)",
+            "set_interface(0,1)",
+            "clear_halt(0x81)",
+            "reset"
+        ],
         "intercepted requests must reach the trait methods and never submit()"
     );
 
@@ -575,21 +672,36 @@ async fn client_disconnect_aborts_urbs_closes_device_and_emits_events() {
     let mut events = h.registry.subscribe();
 
     let d = import(&h, "1-1").await;
-    let _parked: Vec<_> = (0..3).map(|_| d.submit(UrbSpec::input(1, 64)).unwrap()).collect();
-    wait_until("URBs reached the backend", || probe.started.load(Ordering::SeqCst) == 3).await;
+    let _parked: Vec<_> = (0..3)
+        .map(|_| d.submit(UrbSpec::input(1, 64)).unwrap())
+        .collect();
+    wait_until("URBs reached the backend", || {
+        probe.started.load(Ordering::SeqCst) == 3
+    })
+    .await;
     drop(d);
     drop(_parked);
 
     wait_until("released", || attached(&h, "1-1").is_none()).await;
-    assert_eq!(probe.cancelled.load(Ordering::SeqCst), 3, "in-flight URBs must be dropped");
+    assert_eq!(
+        probe.cancelled.load(Ordering::SeqCst),
+        3,
+        "in-flight URBs must be dropped"
+    );
     assert_eq!(probe.closes.load(Ordering::SeqCst), 1);
 
     let mut seen = Vec::new();
     while let Ok(e) = events.try_recv() {
         seen.push(e);
     }
-    assert!(seen.iter().any(|e| matches!(e, ServerEvent::Attached { busid, .. } if busid == "1-1")));
-    assert!(seen.iter().any(|e| matches!(e, ServerEvent::Detached { busid, .. } if busid == "1-1")));
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, ServerEvent::Attached { busid, .. } if busid == "1-1"))
+    );
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, ServerEvent::Detached { busid, .. } if busid == "1-1"))
+    );
 }
 
 #[tokio::test]
@@ -598,7 +710,10 @@ async fn registry_remove_ends_the_session() {
     let h = start(&[], vec![dev]).await;
     let d = import(&h, "1-1").await;
     let parked = d.submit(UrbSpec::input(1, 64)).unwrap();
-    wait_until("URB reached the backend", || probe.started.load(Ordering::SeqCst) == 1).await;
+    wait_until("URB reached the backend", || {
+        probe.started.load(Ordering::SeqCst) == 1
+    })
+    .await;
 
     assert!(h.registry.remove("1-1"));
     assert!(!h.registry.remove("1-1"));
@@ -607,18 +722,27 @@ async fn registry_remove_ends_the_session() {
     assert_eq!(probe.cancelled.load(Ordering::SeqCst), 1);
     assert!(d.get_device_descriptor().await.is_err());
     assert!(vt_client::list_devices(h.addr).await.unwrap().is_empty());
-    assert!(matches!(vt_client::import(h.addr, "1-1").await, Err(ClientError::ImportRefused(4))));
+    assert!(matches!(
+        vt_client::import(h.addr, "1-1").await,
+        Err(ClientError::ImportRefused(4))
+    ));
 }
 
 #[tokio::test]
 async fn allow_list_filters_by_source_address() {
     let (dev, _) = TestDevice::new("1-1");
     let denied = start(&["10.0.0.0/8"], vec![dev]).await;
-    assert!(vt_client::list_devices(denied.addr).await.is_err(), "loopback is not in 10/8");
+    assert!(
+        vt_client::list_devices(denied.addr).await.is_err(),
+        "loopback is not in 10/8"
+    );
 
     let (dev, _) = TestDevice::new("1-1");
     let allowed = start(&["127.0.0.0/8"], vec![dev]).await;
-    assert_eq!(vt_client::list_devices(allowed.addr).await.unwrap().len(), 1);
+    assert_eq!(
+        vt_client::list_devices(allowed.addr).await.unwrap().len(),
+        1
+    );
 }
 
 #[tokio::test]
@@ -637,10 +761,16 @@ async fn registry_validates_busids() {
     let (a, _) = TestDevice::new("1-1");
     registry.add(a).unwrap();
     let (dup, _) = TestDevice::new("1-1");
-    assert!(matches!(registry.add(dup), Err(RegistryError::DuplicateBusid(_))));
+    assert!(matches!(
+        registry.add(dup),
+        Err(RegistryError::DuplicateBusid(_))
+    ));
     for bad in ["", "has space", &"x".repeat(32)] {
         let (d, _) = TestDevice::new(bad);
-        assert!(matches!(registry.add(d), Err(RegistryError::InvalidBusid(_))), "{bad:?}");
+        assert!(
+            matches!(registry.add(d), Err(RegistryError::InvalidBusid(_))),
+            "{bad:?}"
+        );
     }
     let (ok, _) = TestDevice::new(&"y".repeat(31));
     registry.add(ok).unwrap();
@@ -673,22 +803,51 @@ async fn sim_echo_round_trip_and_descriptors() {
     let d = import(&h, "1-1").await;
 
     let dd = d.get_device_descriptor().await.unwrap();
-    assert_eq!((dd.vendor_id, dd.product_id, dd.device_class), (0x1209, 0x0001, 0xff));
+    assert_eq!(
+        (dd.vendor_id, dd.product_id, dd.device_class),
+        (0x1209, 0x0001, 0xff)
+    );
     assert_eq!(dd.max_packet_size0, 64);
     let cfg = d.get_config_descriptor(0).await.unwrap();
     assert_eq!(cfg.value, 1);
-    let eps: Vec<_> = cfg.default_endpoints().map(|e| (e.address, e.attributes)).collect();
+    let eps: Vec<_> = cfg
+        .default_endpoints()
+        .map(|e| (e.address, e.attributes))
+        .collect();
     assert_eq!(eps, [(0x01, 2), (0x81, 2)]);
     let raw = d.get_config_descriptor_raw(0).await.unwrap();
-    assert_eq!(raw.len(), u16::from_le_bytes([raw[2], raw[3]]) as usize, "wTotalLength is exact");
+    assert_eq!(
+        raw.len(),
+        u16::from_le_bytes([raw[2], raw[3]]) as usize,
+        "wTotalLength is exact"
+    );
 
     assert_eq!(d.get_langids().await.unwrap(), [0x0409]);
-    assert_eq!(d.get_string(dd.manufacturer_index, 0x0409).await.unwrap(), "VirtualThere");
-    assert!(d.get_string(dd.serial_index, 0x0409).await.unwrap().starts_with("VT-SIM-ECHO"));
+    assert_eq!(
+        d.get_string(dd.manufacturer_index, 0x0409).await.unwrap(),
+        "VirtualThere"
+    );
+    assert!(
+        d.get_string(dd.serial_index, 0x0409)
+            .await
+            .unwrap()
+            .starts_with("VT-SIM-ECHO")
+    );
     // status / configuration
-    assert_eq!(d.control_in([0x80, 0x00, 0, 0, 0, 0, 2, 0]).await.unwrap(), [0, 0]);
-    assert_eq!(d.control_in([0x80, 0x08, 0, 0, 0, 0, 1, 0]).await.unwrap(), [1]);
-    assert_eq!(d.control_in([0x82, 0x00, 0, 0, 0x81, 0, 2, 0]).await.unwrap(), [0, 0]);
+    assert_eq!(
+        d.control_in([0x80, 0x00, 0, 0, 0, 0, 2, 0]).await.unwrap(),
+        [0, 0]
+    );
+    assert_eq!(
+        d.control_in([0x80, 0x08, 0, 0, 0, 0, 1, 0]).await.unwrap(),
+        [1]
+    );
+    assert_eq!(
+        d.control_in([0x82, 0x00, 0, 0, 0x81, 0, 2, 0])
+            .await
+            .unwrap(),
+        [0, 0]
+    );
     // unsupported descriptor type stalls without ending the session
     assert!(matches!(
         d.get_descriptor(0x0f, 0, 0, 5).await,
@@ -705,13 +864,19 @@ async fn sim_echo_round_trip_and_descriptors() {
     assert_eq!(back, payload);
 
     // halt: SET_FEATURE(ENDPOINT_HALT) stalls the endpoint until CLEAR_FEATURE (intercepted)
-    d.control_out([0x02, 0x03, 0, 0, 0x01, 0, 0, 0], Vec::new()).await.unwrap();
-    assert!(matches!(d.transfer_out(1, vec![1]).await, Err(ClientError::Urb(s)) if s == status::STALL));
+    d.control_out([0x02, 0x03, 0, 0, 0x01, 0, 0, 0], Vec::new())
+        .await
+        .unwrap();
+    assert!(
+        matches!(d.transfer_out(1, vec![1]).await, Err(ClientError::Urb(s)) if s == status::STALL)
+    );
     d.clear_halt(0x01).await.unwrap();
     d.transfer_out(1, vec![1]).await.unwrap();
     // SET_CONFIGURATION 0 unconfigures: endpoints disappear from the active descriptor
     d.set_configuration(0).await.unwrap();
-    assert!(matches!(d.transfer_out(1, vec![1]).await, Err(ClientError::Urb(s)) if s == status::STALL));
+    assert!(
+        matches!(d.transfer_out(1, vec![1]).await, Err(ClientError::Urb(s)) if s == status::STALL)
+    );
     d.set_configuration(1).await.unwrap();
     d.transfer_out(1, vec![2]).await.unwrap();
 }
@@ -719,14 +884,24 @@ async fn sim_echo_round_trip_and_descriptors() {
 #[tokio::test]
 async fn sim_gamepad_reports_and_rumble_round_trip() {
     use vt_server::sim::gamepad::{self, parse_report};
-    let h = start(&[], vec![Arc::new(vt_server::sim::GamepadDevice::new("1-1"))]).await;
+    let h = start(
+        &[],
+        vec![Arc::new(vt_server::sim::GamepadDevice::new("1-1"))],
+    )
+    .await;
     let d = import(&h, "1-1").await;
 
     let dd = d.get_device_descriptor().await.unwrap();
     assert_eq!((dd.vendor_id, dd.product_id), (0x045e, 0x02fe));
-    assert_eq!(d.get_string(dd.product_index, 0x0409).await.unwrap(), "Xbox Wireless Adapter for Windows");
+    assert_eq!(
+        d.get_string(dd.product_index, 0x0409).await.unwrap(),
+        "Xbox Wireless Adapter for Windows"
+    );
     let cfg = d.get_config_descriptor(0).await.unwrap();
-    assert!(cfg.default_endpoints().any(|e| e.address == 0x81 && e.max_packet_size == 64 && e.interval == 1));
+    assert!(
+        cfg.default_endpoints()
+            .any(|e| e.address == 0x81 && e.max_packet_size == 64 && e.interval == 1)
+    );
     assert_eq!(h.registry.list()[0].info.speed, Speed::High);
 
     // deterministic stream: counters strictly +1, timestamps non-decreasing
@@ -738,11 +913,17 @@ async fn sim_gamepad_reports_and_rumble_round_trip() {
         assert!(r.rumble.is_none());
         if let Some(prev) = &last {
             assert_eq!(r.counter, prev.counter + 1);
-            assert!(r.timestamp_us >= prev.timestamp_us + 3_000, "reports are paced");
+            assert!(
+                r.timestamp_us >= prev.timestamp_us + 3_000,
+                "reports are paced"
+            );
         }
         last = Some(r);
     }
-    assert!(started.elapsed() >= Duration::from_millis(80), "25 reports at 4 ms cannot be faster");
+    assert!(
+        started.elapsed() >= Duration::from_millis(80),
+        "25 reports at 4 ms cannot be faster"
+    );
 
     // rumble goes out on interrupt OUT and shows up in a following IN report
     let rumble = [0x00, 0x08, 0x00, 0x7f, 0x40, 0x01, 0x02, 0x03];

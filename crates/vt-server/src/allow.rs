@@ -19,14 +19,17 @@ impl FromStr for Cidr {
             Some((a, p)) => (a, Some(p)),
             None => (s, None),
         };
-        let addr: IpAddr =
-            addr_part.parse().map_err(|_| format!("invalid network address in CIDR {s:?}"))?;
+        let addr: IpAddr = addr_part
+            .parse()
+            .map_err(|_| format!("invalid network address in CIDR {s:?}"))?;
         let addr = addr.to_canonical();
         let max = if addr.is_ipv4() { 32 } else { 128 };
         let prefix = match prefix_part {
             None => max,
             Some(p) => {
-                let n: u8 = p.parse().map_err(|_| format!("invalid prefix length in CIDR {s:?}"))?;
+                let n: u8 = p
+                    .parse()
+                    .map_err(|_| format!("invalid prefix length in CIDR {s:?}"))?;
                 if n > max {
                     return Err(format!("prefix length {n} too large in CIDR {s:?}"));
                 }
@@ -40,9 +43,12 @@ impl FromStr for Cidr {
 impl Cidr {
     pub fn contains(&self, ip: IpAddr) -> bool {
         match (self.addr, ip.to_canonical()) {
-            (IpAddr::V4(net), IpAddr::V4(ip)) => {
-                masked(u32::from(net) as u128, u32::from(ip) as u128, self.prefix, 32)
-            }
+            (IpAddr::V4(net), IpAddr::V4(ip)) => masked(
+                u32::from(net) as u128,
+                u32::from(ip) as u128,
+                self.prefix,
+                32,
+            ),
             (IpAddr::V6(net), IpAddr::V6(ip)) => {
                 masked(u128::from(net), u128::from(ip), self.prefix, 128)
             }
@@ -65,7 +71,11 @@ pub struct AllowList(Vec<Cidr>);
 
 impl AllowList {
     pub fn parse<S: AsRef<str>>(entries: &[S]) -> Result<Self, String> {
-        entries.iter().map(|e| e.as_ref().parse()).collect::<Result<Vec<_>, _>>().map(Self)
+        entries
+            .iter()
+            .map(|e| e.as_ref().parse())
+            .collect::<Result<Vec<_>, _>>()
+            .map(Self)
     }
 
     pub fn permits(&self, ip: IpAddr) -> bool {
@@ -93,7 +103,11 @@ mod tests {
         assert!(!l.permits(ip("192.168.2.1")));
         assert!(l.permits(ip("10.0.0.5")));
         assert!(!l.permits(ip("10.0.0.6")));
-        assert!(AllowList::parse(&["0.0.0.0/0"]).unwrap().permits(ip("8.8.8.8")));
+        assert!(
+            AllowList::parse(&["0.0.0.0/0"])
+                .unwrap()
+                .permits(ip("8.8.8.8"))
+        );
     }
 
     #[test]
@@ -101,7 +115,10 @@ mod tests {
         let l = AllowList::parse(&["fd00::/8", "172.16.0.0/12"]).unwrap();
         assert!(l.permits(ip("fd12::1")));
         assert!(!l.permits(ip("fe80::1")));
-        assert!(l.permits(ip("::ffff:172.20.1.1")), "v4-mapped v6 is matched as v4");
+        assert!(
+            l.permits(ip("::ffff:172.20.1.1")),
+            "v4-mapped v6 is matched as v4"
+        );
     }
 
     #[test]

@@ -110,7 +110,11 @@ impl GamepadDevice {
 
     /// Like [`new`](Self::new) with a custom time between reports.
     pub fn with_interval(busid: &str, interval: Duration) -> Self {
-        let devnum = busid.rsplit('-').next().and_then(|n| n.parse().ok()).unwrap_or(1);
+        let devnum = busid
+            .rsplit('-')
+            .next()
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(1);
         let common = SimCommon::new(Spec {
             busid: busid.to_owned(),
             path: "sim/gamepad".into(),
@@ -128,17 +132,41 @@ impl GamepadDevice {
                 SERIAL.into(),
             ],
             endpoints: vec![
-                EpSpec { address: EP_INT_IN, attributes: 3, max_packet: 64, interval: 1 },
-                EpSpec { address: EP_INT_OUT, attributes: 3, max_packet: 64, interval: 1 },
-                EpSpec { address: EP_BULK_IN, attributes: 2, max_packet: 512, interval: 0 },
-                EpSpec { address: EP_BULK_OUT, attributes: 2, max_packet: 512, interval: 0 },
+                EpSpec {
+                    address: EP_INT_IN,
+                    attributes: 3,
+                    max_packet: 64,
+                    interval: 1,
+                },
+                EpSpec {
+                    address: EP_INT_OUT,
+                    attributes: 3,
+                    max_packet: 64,
+                    interval: 1,
+                },
+                EpSpec {
+                    address: EP_BULK_IN,
+                    attributes: 2,
+                    max_packet: 512,
+                    interval: 0,
+                },
+                EpSpec {
+                    address: EP_BULK_OUT,
+                    attributes: 2,
+                    max_packet: 512,
+                    interval: 0,
+                },
             ],
         });
         Self {
             inner: Arc::new(Inner {
                 common,
                 bulk: ByteQueue::new(),
-                state: std::sync::Mutex::new(State { counter: 0, last_report: None, rumble: None }),
+                state: std::sync::Mutex::new(State {
+                    counter: 0,
+                    last_report: None,
+                    rumble: None,
+                }),
                 start: Instant::now(),
                 interval,
             }),
@@ -182,7 +210,11 @@ impl Inner {
                 let mut report = self.next_report().await;
                 if (urb.length as usize) < report.len() {
                     report.truncate(urb.length as usize);
-                    return UrbResult { status: status::OVERFLOW, data: report, ..Default::default() };
+                    return UrbResult {
+                        status: status::OVERFLOW,
+                        data: report,
+                        ..Default::default()
+                    };
                 }
                 UrbResult::input(report)
             }
@@ -274,7 +306,11 @@ mod tests {
         assert_eq!(r.len(), REPORT_LEN);
         assert_eq!(
             parse_report(&r),
-            Some(Report { counter: 7, timestamp_us: 1234, rumble: Some(vec![1, 2, 3]) })
+            Some(Report {
+                counter: 7,
+                timestamp_us: 1234,
+                rumble: Some(vec![1, 2, 3])
+            })
         );
         let r = build_report(8, 99, None);
         assert_eq!(parse_report(&r).unwrap().rumble, None);

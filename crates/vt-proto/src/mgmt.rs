@@ -229,7 +229,11 @@ pub async fn read_devlist_reply<R: AsyncRead + Unpin>(r: &mut R) -> Result<Vec<E
         let mut interfaces = Vec::with_capacity(device.num_interfaces as usize);
         for _ in 0..device.num_interfaces {
             let i: [u8; INTERFACE_RECORD_LEN] = read_array(r).await?;
-            interfaces.push(InterfaceRecord { class: i[0], subclass: i[1], protocol: i[2] });
+            interfaces.push(InterfaceRecord {
+                class: i[0],
+                subclass: i[1],
+                protocol: i[2],
+            });
         }
         devices.push(ExportedDevice { device, interfaces });
     }
@@ -246,11 +250,22 @@ pub fn encode_import_reply(reply: &ImportReply) -> Vec<u8> {
             dev.encode(&mut out, dev.num_interfaces);
             out
         }
-        Err(status) => op_header(OP_REP_IMPORT, if *status == st::OK { st::ERROR } else { *status }).to_vec(),
+        Err(status) => op_header(
+            OP_REP_IMPORT,
+            if *status == st::OK {
+                st::ERROR
+            } else {
+                *status
+            },
+        )
+        .to_vec(),
     }
 }
 
-pub async fn write_import_reply<W: AsyncWrite + Unpin>(w: &mut W, reply: &ImportReply) -> Result<()> {
+pub async fn write_import_reply<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    reply: &ImportReply,
+) -> Result<()> {
     w.write_all(&encode_import_reply(reply)).await?;
     w.flush().await?;
     Ok(())

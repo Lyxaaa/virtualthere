@@ -3,8 +3,8 @@
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use crate::{
-    MAX_ENDPOINT, MAX_ISO_PACKETS, MAX_TRANSFER_BUFFER, ProtoError, Result, be32, be32i, read_array,
-    read_vec,
+    MAX_ENDPOINT, MAX_ISO_PACKETS, MAX_TRANSFER_BUFFER, ProtoError, Result, be32, be32i,
+    read_array, read_vec,
 };
 
 pub const CMD_SUBMIT: u32 = 0x0000_0001;
@@ -154,7 +154,9 @@ fn wire_packets(iso: &[IsoDescriptor]) -> i32 {
 }
 
 fn read_iso_descriptors(raw: &[u8]) -> Vec<IsoDescriptor> {
-    raw.chunks_exact(ISO_DESCRIPTOR_LEN)
+    raw.as_chunks::<ISO_DESCRIPTOR_LEN>()
+        .0
+        .iter()
         .map(|c| IsoDescriptor {
             offset: be32(c, 0),
             length: be32(c, 4),
@@ -179,9 +181,17 @@ pub fn encode_command(cmd: &Command) -> Result<Vec<u8>> {
             if s.direction == Direction::In && !s.data.is_empty() {
                 return Err(ProtoError::Invalid("IN submit with payload"));
             }
-            let mut out =
-                Vec::with_capacity(URB_HEADER_LEN + s.data.len() + s.iso.len() * ISO_DESCRIPTOR_LEN);
-            put_base(&mut out, CMD_SUBMIT, s.seqnum, s.devid, s.direction.to_wire(), s.ep as u32);
+            let mut out = Vec::with_capacity(
+                URB_HEADER_LEN + s.data.len() + s.iso.len() * ISO_DESCRIPTOR_LEN,
+            );
+            put_base(
+                &mut out,
+                CMD_SUBMIT,
+                s.seqnum,
+                s.devid,
+                s.direction.to_wire(),
+                s.ep as u32,
+            );
             out.extend_from_slice(&s.transfer_flags.to_be_bytes());
             out.extend_from_slice(&s.transfer_buffer_length.to_be_bytes());
             out.extend_from_slice(&s.start_frame.to_be_bytes());
@@ -197,7 +207,14 @@ pub fn encode_command(cmd: &Command) -> Result<Vec<u8>> {
                 return Err(ProtoError::Invalid("endpoint"));
             }
             let mut out = Vec::with_capacity(URB_HEADER_LEN);
-            put_base(&mut out, CMD_UNLINK, u.seqnum, u.devid, u.direction.to_wire(), u.ep as u32);
+            put_base(
+                &mut out,
+                CMD_UNLINK,
+                u.seqnum,
+                u.devid,
+                u.direction.to_wire(),
+                u.ep as u32,
+            );
             out.extend_from_slice(&u.unlink_seqnum.to_be_bytes());
             out.resize(URB_HEADER_LEN, 0);
             Ok(out)
@@ -246,8 +263,11 @@ pub async fn read_command<R: AsyncRead + Unpin>(r: &mut R) -> Result<Command> {
             };
             check_iso_count(n_iso)?;
 
-            let data =
-                if direction == Direction::Out { read_vec(r, buf_len).await? } else { Vec::new() };
+            let data = if direction == Direction::Out {
+                read_vec(r, buf_len).await?
+            } else {
+                Vec::new()
+            };
             let iso = if n_iso > 0 {
                 read_iso_descriptors(&read_vec(r, n_iso * ISO_DESCRIPTOR_LEN).await?)
             } else {
@@ -256,7 +276,9 @@ pub async fn read_command<R: AsyncRead + Unpin>(r: &mut R) -> Result<Command> {
             for d in &iso {
                 let end = (d.offset as u64) + (d.length as u64);
                 if end > buf_len as u64 {
-                    return Err(ProtoError::Invalid("iso descriptor outside transfer buffer"));
+                    return Err(ProtoError::Invalid(
+                        "iso descriptor outside transfer buffer",
+                    ));
                 }
             }
             Ok(Command::Submit(CmdSubmit {
@@ -290,8 +312,9 @@ pub fn encode_reply(reply: &Reply) -> Result<Vec<u8>> {
         Reply::Submit(s) => {
             check_buffer(s.data.len())?;
             check_iso_count(s.iso.len())?;
-            let mut out =
-                Vec::with_capacity(URB_HEADER_LEN + s.data.len() + s.iso.len() * ISO_DESCRIPTOR_LEN);
+            let mut out = Vec::with_capacity(
+                URB_HEADER_LEN + s.data.len() + s.iso.len() * ISO_DESCRIPTOR_LEN,
+            );
             put_base(&mut out, RET_SUBMIT, s.seqnum, 0, 0, 0);
             out.extend_from_slice(&s.status.to_be_bytes());
             out.extend_from_slice(&s.actual_length.to_be_bytes());
@@ -348,7 +371,11 @@ where
                 n => n as usize,
             };
             check_iso_count(n_iso)?;
-            let data = if has_payload(seqnum) { read_vec(r, actual).await? } else { Vec::new() };
+            let data = if has_payload(seqnum) {
+                read_vec(r, actual).await?
+            } else {
+                Vec::new()
+            };
             let iso = if n_iso > 0 {
                 read_iso_descriptors(&read_vec(r, n_iso * ISO_DESCRIPTOR_LEN).await?)
             } else {
@@ -364,7 +391,10 @@ where
                 iso,
             }))
         }
-        RET_UNLINK => Ok(Reply::Unlink(RetUnlink { seqnum, status: be32i(&h, 20) })),
+        RET_UNLINK => Ok(Reply::Unlink(RetUnlink {
+            seqnum,
+            status: be32i(&h, 20),
+        })),
         other => Err(ProtoError::UnknownCommand(other)),
     }
 }

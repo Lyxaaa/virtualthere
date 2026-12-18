@@ -132,7 +132,11 @@ impl SimCommon {
     }
 
     pub fn active_config_descriptor(&self) -> Vec<u8> {
-        if self.is_configured() { self.config_descriptor.clone() } else { Vec::new() }
+        if self.is_configured() {
+            self.config_descriptor.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     pub fn open(&self) -> Result<(), i32> {
@@ -257,7 +261,7 @@ impl SimCommon {
         } else {
             let ok = || UrbResult::output(urb.data.len() as u32);
             match (req, recipient) {
-                (0x05, 0) => ok(),                                    // SET_ADDRESS
+                (0x05, 0) => ok(), // SET_ADDRESS
                 (0x09, 0) if self.set_configuration(value as u8) == 0 => ok(),
                 (0x0b, 1) if self.set_interface(index as u8, value as u8) == 0 => ok(),
                 (0x03, 2) if value == 0 && self.has_endpoint(index as u8) => {
@@ -280,7 +284,10 @@ pub(crate) struct ByteQueue {
 
 impl ByteQueue {
     pub fn new() -> Self {
-        Self { queue: Mutex::new(VecDeque::new()), notify: Notify::new() }
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+        }
     }
 
     pub fn push(&self, data: &[u8]) {
