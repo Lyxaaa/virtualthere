@@ -494,6 +494,40 @@ mod tests {
     }
 
     #[test]
+    fn started_engine_answers_usbip_devlist_over_tcp() {
+        use std::io::{Read, Write};
+        let _g = lock(&SERIAL);
+        let e = Engine::global();
+        e.stop();
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        e.start(port, "").expect("engine starts");
+        // The bind happens on the runtime; retry briefly.
+        let mut sock = None;
+        for _ in 0..50 {
+            if let Ok(s) = std::net::TcpStream::connect(("127.0.0.1", port)) {
+                sock = Some(s);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let mut s = sock.expect("server accepts connections");
+        // OP_REQ_DEVLIST: version 0x0111, command 0x8005, status 0.
+        s.write_all(&[0x01, 0x11, 0x80, 0x05, 0, 0, 0, 0]).unwrap();
+        let mut reply = [0u8; 12];
+        s.read_exact(&mut reply).unwrap();
+        // OP_REP_DEVLIST, status 0, zero devices exported.
+        assert_eq!(reply, [0x01, 0x11, 0x00, 0x05, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let v: Value = serde_json::from_str(&e.status_json()).unwrap();
+        assert_eq!(v["running"], true, "{v}");
+        assert_eq!(v["port"], port);
+        e.stop();
+    }
+
+    #[test]
     fn panic_text_extracts_messages() {
         assert_eq!(panic_text(Box::new("boom")), "boom");
         assert_eq!(panic_text(Box::new(String::from("bang"))), "bang");
