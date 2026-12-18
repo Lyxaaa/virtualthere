@@ -529,6 +529,17 @@ async fn set_configuration_releases_sets_and_reclaims_in_order() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn set_configuration_to_the_active_value_touches_nothing() {
+    // usbip-win2 re-sends SET_CONFIGURATION(1) for an already configured device.
+    let (fake, dev) = device_with(testdata::build(&[(1, &[0]), (2, &[0, 1])]));
+    dev.open().await.unwrap();
+    fake.clear_calls();
+    assert_eq!(dev.set_configuration(1).await, status::OK);
+    assert!(fake.calls().is_empty(), "no ioctl: {:?}", fake.calls());
+    assert_eq!(dev.info().configuration_value, 1);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn set_configuration_errors_are_reported_and_state_is_kept() {
     let (fake, dev) = device_with(testdata::build(&[(1, &[0]), (2, &[0, 1])]));
     dev.open().await.unwrap();

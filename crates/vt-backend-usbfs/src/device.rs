@@ -842,6 +842,13 @@ impl UsbDevice for UsbfsDevice {
             if value != 0 && self.config_bytes(value).is_none() {
                 return status::INVALID;
             }
+            // Clients (usbip-win2 in particular) send SET_CONFIGURATION for the configuration that
+            // is already active while enumerating. Re-running it would release our claims and ask
+            // the kernel to reconfigure, which on Android can hit SELinux/EBUSY and lets kernel
+            // drivers rebind. Nothing changes, so report success without touching the device.
+            if value != 0 && value == self.active_config_value() {
+                return status::OK;
+            }
             self.release_all(&mut claims, false).await;
             let r = self
                 .blocking(move |io| io.set_configuration(value))
