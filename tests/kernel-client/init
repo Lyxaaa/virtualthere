@@ -1,7 +1,7 @@
 #!/bin/sh
 # PID 1 inside the QEMU guest. Kernel cmdline carries vt_server=<ip> vt_busid=<busid> vt_cmd=<script>
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
-mkdir -p /dev/pts /run && mount -t devpts devpts /dev/pts
+mkdir -p /dev/pts /run /var && ln -sf /run /var/run && mount -t devpts devpts /dev/pts
 echo /bin/mdev > /proc/sys/kernel/hotplug 2>/dev/null; mdev -s
 arg() { tr ' ' '\n' < /proc/cmdline | grep "^$1=" | head -1 | cut -d= -f2-; }
 for m in failover net_failover virtio_net usbip-core vhci-hcd usbhid hid-generic xpad cdc-acm joydev evdev; do modprobe "$m" 2>/dev/null; done

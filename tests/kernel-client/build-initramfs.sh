@@ -12,7 +12,7 @@ copy_bin() {
 }
 copy_bin "$(command -v usbip)"
 copy_bin "$(command -v lsusb)"
-cp /usr/share/hwdata/usb.ids $R/usr/share/hwdata/ 2>/dev/null || cp /usr/share/misc/usb.ids $R/usr/share/hwdata/ 2>/dev/null || true
+mkdir -p $R/usr/share/misc; for f in /usr/share/hwdata/usb.ids /usr/share/misc/usb.ids /var/lib/usbutils/usb.ids; do [ -f $f ] && cp -L $f $R/usr/share/misc/usb.ids && cp -L $f $R/usr/share/hwdata/usb.ids && break; done; true
 # kernel modules needed for networking (virtio), USB/IP client, and class drivers
 M=/lib/modules/$KVER
 for mod in virtio_net failover net_failover usbip-core vhci-hcd usbhid hid-generic xpad cdc-acm usbserial ff-memless joydev evdev; do
