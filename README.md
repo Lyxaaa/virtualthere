@@ -4,6 +4,10 @@
 
 Created in [T3 Code](https://t3.codes).
 
+> **Setting up the real thing** (Android TV box sharing an Xbox Wireless Adapter with a Windows PC)?
+> Start with [docs/SETUP-homatics-windows11.md](docs/SETUP-homatics-windows11.md); the PowerShell kit
+> that automates the PC side lives in [setup/windows](setup/windows/README.md).
+
 ## Quick start (containers)
 
 VirtualThere shares USB devices over the network using the standard USB/IP protocol (v1.1.1, TCP
@@ -121,10 +125,13 @@ chose *Use by default*.
 
 ### On the Windows PC
 
+The [setup kit](setup/windows/README.md) does all of this for you (`Install-UsbipWin2.ps1`, then
+`Connect-VirtualThere.ps1 -Box <box-ip> -Watch`); the manual steps are:
+
 1. Install the signed release from
    [github.com/vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2/releases) (x64 release
    installer; it ships a signed driver, no test-signing needed).
-2. In a terminal (the installer puts `usbip.exe` on the PATH):
+2. In an elevated terminal (`usbip.exe` is installed in `C:\Program Files\USBip\`):
 
    ```bat
    usbip.exe list -r <box-ip>
