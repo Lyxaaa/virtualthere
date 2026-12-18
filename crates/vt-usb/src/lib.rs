@@ -8,6 +8,11 @@
 //! - `submit` may be called many times concurrently on the same device and endpoint. A backend must
 //!   never serialise unrelated endpoints behind each other: an IN URB on an interrupt endpoint may
 //!   stay pending for minutes (game controllers, wireless dongles) while bulk OUT traffic flows.
+//! - ORDERING: the engine calls `submit` in the order URBs arrive from the client and expects
+//!   completions on one endpoint in that same order (USB guarantees this; the client's driver,
+//!   e.g. a bulk byte stream, relies on it). So a backend must queue the transfer with the OS
+//!   (or its internal per-endpoint queue) in the synchronous body of `submit`, before returning
+//!   the future, never lazily when the future is first polled.
 //! - Dropping the future returned by `submit` means the URB was unlinked by the client. The backend
 //!   must cancel the transfer if it can and must not deliver its data to anyone else.
 //! - Status values are negative Linux errno numbers, exactly as USB/IP puts them on the wire

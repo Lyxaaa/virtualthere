@@ -1,10 +1,12 @@
 //! `virtualthere-server`: export USB devices over USB/IP.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
+use vt_backend_usbfs::{LinuxUsbEntry, UsbfsDevice, list_linux_devices, parse_usbfs_path};
 use vt_server::sim::{CdcAcmDevice, EchoDevice, GamepadDevice, Xbox360Device};
 use vt_server::{Registry, Server, ServerConfig, ServerEvent};
 
@@ -21,6 +23,14 @@ struct Args {
     /// in the order given.
     #[arg(long = "sim", value_enum, value_name = "KIND")]
     sim: Vec<SimKind>,
+    /// Export a real USB device through Linux usbfs (repeatable). SPEC is a sysfs busid
+    /// (`1-2`, `3-1.4`), a `VID:PID` pair in hex (`045e:02fe`) or a `/dev/bus/usb/BBB/DDD` path.
+    /// No root needed when a udev rule gives this user read/write access to the device node.
+    #[arg(long = "usb", value_name = "SPEC")]
+    usb: Vec<String>,
+    /// List the local USB devices that `--usb` can export, then exit.
+    #[arg(long)]
+    list_usb: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -47,20 +57,109 @@ fn add_sims(registry: &Registry, sims: &[SimKind]) -> Result<()> {
     Ok(())
 }
 
-/// BACKEND HOOK: real USB backends get registered here.
-///
-/// Later work adds, for example, a Linux usbfs backend (`vt-backend-nusb`): enumerate the
-/// physical devices the user asked to share and call `registry.add(Arc::new(backend_device))` for
-/// each one, then watch for hotplug and call `registry.remove(busid)` on unplug. Intentionally
-/// empty for now: only simulated devices are exported.
-fn add_real_backends(_registry: &Registry) -> Result<()> {
+/// Resolve one `--usb` SPEC to the local device it names.
+fn resolve_usb(spec: &str, devices: &[LinuxUsbEntry]) -> Result<LinuxUsbEntry> {
+    if spec.starts_with('/') {
+        let (bus, dev) = parse_usbfs_path(Path::new(spec))
+            .with_context(|| format!("{spec} is not a /dev/bus/usb/BBB/DDD path"))?;
+        return devices
+            .iter()
+            .find(|e| e.busnum == bus && e.devnum == dev)
+            .cloned()
+            .with_context(|| format!("no USB device at {spec}"));
+    }
+    if let Some((v, p)) = spec.split_once(':') {
+        let vid = u16::from_str_radix(v, 16).with_context(|| format!("bad vendor id in {spec}"))?;
+        let pid =
+            u16::from_str_radix(p, 16).with_context(|| format!("bad product id in {spec}"))?;
+        let mut found = devices
+            .iter()
+            .filter(|e| e.vendor_id == vid && e.product_id == pid);
+        let first = found
+            .next()
+            .with_context(|| format!("no USB device {vid:04x}:{pid:04x} connected"))?;
+        if found.next().is_some() {
+            bail!("several {vid:04x}:{pid:04x} devices are connected; pick one by busid");
+        }
+        return Ok(first.clone());
+    }
+    devices
+        .iter()
+        .find(|e| e.busid == spec)
+        .cloned()
+        .with_context(|| format!("no USB device with busid {spec} (try --list-usb)"))
+}
+
+/// Export the real devices named by `--usb` through the usbfs backend.
+fn add_real_backends(registry: &Registry, specs: &[String]) -> Result<()> {
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let devices = list_linux_devices();
+    for spec in specs {
+        let entry = resolve_usb(spec, &devices)?;
+        if entry.is_hub() {
+            bail!(
+                "{} is a USB hub; export the devices behind it instead",
+                entry.busid
+            );
+        }
+        let device = UsbfsDevice::open_path_as(&entry.path, &entry.busid, entry.label())
+            .with_context(|| {
+                format!(
+                    "cannot open {} ({}). Without root, add a udev rule such as\n  \
+                     SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{:04x}\", ATTR{{idProduct}}==\"{:04x}\", MODE=\"0660\", GROUP=\"plugdev\"\n\
+                     and make sure this user is in that group",
+                    entry.path,
+                    entry.label(),
+                    entry.vendor_id,
+                    entry.product_id
+                )
+            })?;
+        registry
+            .add(Arc::new(device))
+            .with_context(|| format!("cannot export {}", entry.busid))?;
+    }
     Ok(())
+}
+
+fn print_local_devices() {
+    let devices = list_linux_devices();
+    if devices.is_empty() {
+        println!("no USB devices found in /sys/bus/usb/devices");
+    }
+    for e in devices {
+        let access = if std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&e.path)
+            .is_ok()
+        {
+            "ok"
+        } else {
+            "no access"
+        };
+        let kind = if e.is_hub() { " [hub]" } else { "" };
+        println!(
+            "{:<10} {:04x}:{:04x}  {:<9} {}{}",
+            e.busid,
+            e.vendor_id,
+            e.product_id,
+            access,
+            e.label(),
+            kind
+        );
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     vt_cli::init_tracing("info");
     let args = Args::parse();
+    if args.list_usb {
+        print_local_devices();
+        return Ok(());
+    }
 
     let server = Server::new(ServerConfig {
         listen: args.listen,
@@ -68,10 +167,10 @@ async fn main() -> Result<()> {
     });
     let registry = server.registry();
     add_sims(&registry, &args.sim)?;
-    add_real_backends(&registry)?;
+    add_real_backends(&registry, &args.usb)?;
     if registry.list().is_empty() {
         tracing::warn!(
-            "no devices exported; pass --sim echo|gamepad|cdc-acm|xbox360 to export simulated devices"
+            "no devices exported; pass --usb SPEC to export a real device or --sim echo|gamepad|cdc-acm|xbox360 for a simulated one"
         );
     }
 

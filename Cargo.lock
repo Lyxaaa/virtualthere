@@ -846,6 +846,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "vt-backend-usbfs",
  "vt-client",
  "vt-proto",
  "vt-server",

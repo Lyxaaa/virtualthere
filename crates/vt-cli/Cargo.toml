@@ -18,6 +18,7 @@ vt-usb.workspace = true
 vt-server.workspace = true
 vt-client.workspace = true
 vt-proto.workspace = true
+vt-backend-usbfs.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
