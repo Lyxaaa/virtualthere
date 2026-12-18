@@ -1,0 +1,22 @@
+#!/bin/sh
+# PID 1 inside the QEMU guest. Kernel cmdline carries vt_server=<ip> vt_busid=<busid> vt_cmd=<script>
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /run && mount -t devpts devpts /dev/pts
+echo /bin/mdev > /proc/sys/kernel/hotplug 2>/dev/null; mdev -s
+arg() { tr ' ' '\n' < /proc/cmdline | grep "^$1=" | head -1 | cut -d= -f2-; }
+for m in failover net_failover virtio_net usbip-core vhci-hcd usbhid hid-generic xpad cdc-acm joydev evdev; do modprobe "$m" 2>/dev/null; done
+ip link set lo up; ip link set eth0 up
+ip addr add 10.0.2.15/24 dev eth0; ip route add default via 10.0.2.2
+echo "nameserver 10.0.2.3" > /etc/resolv.conf
+SERVER=$(arg vt_server); BUSID=$(arg vt_busid)
+echo "=== GUEST: kernel $(cat /proc/sys/kernel/osrelease), vhci: $(ls /sys/devices/platform | grep vhci)"
+echo "=== GUEST: usbip list -r $SERVER"; usbip list -r "$SERVER"
+echo "=== GUEST: usbip attach -r $SERVER -b $BUSID"; usbip attach -r "$SERVER" -b "$BUSID"; echo "attach exit=$?"
+sleep 4; mdev -s
+echo "=== GUEST: usbip port"; usbip port
+echo "=== GUEST: lsusb"; lsusb
+echo "=== GUEST: kernel log (usb)"; dmesg | grep -i -E "usb|vhci|input|xpad|acm|hid" | tail -40
+echo "=== GUEST: /dev nodes"; ls /dev | grep -E "input|ttyACM|js|hidraw" ; ls /dev/input 2>/dev/null
+if [ -x /bin/vt-guest-test ]; then echo "=== GUEST: device test"; /bin/vt-guest-test; echo "guest-test exit=$?"; fi
+echo "=== GUEST: done"
+poweroff -f
