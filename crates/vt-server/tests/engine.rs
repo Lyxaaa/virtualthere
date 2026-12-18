@@ -947,3 +947,223 @@ async fn sim_gamepad_reports_and_rumble_round_trip() {
         other => panic!("{other:?}"),
     }
 }
+
+#[tokio::test]
+async fn sim_cdc_acm_class_requests_and_loopback_over_the_wire() {
+    let dev = vt_server::sim::CdcAcmDevice::new("1-1");
+    let h = start(&[], vec![Arc::new(dev.clone())]).await;
+    let d = import(&h, "1-1").await;
+
+    let dd = d.get_device_descriptor().await.unwrap();
+    assert_eq!(
+        (dd.vendor_id, dd.product_id, dd.device_class),
+        (0x1209, 0x0002, 0x02)
+    );
+    let info = &h.registry.list()[0].info;
+    assert_eq!(info.interfaces.len(), 2);
+    let cfg = d.get_config_descriptor(0).await.unwrap();
+    let eps: Vec<_> = cfg
+        .default_endpoints()
+        .map(|e| (e.address, e.attributes))
+        .collect();
+    assert_eq!(eps, [(0x83, 3), (0x81, 2), (0x02, 2)]);
+
+    // what cdc_acm does: SET_INTERFACE on both interfaces is intercepted and accepted
+    d.set_interface(0, 0).await.unwrap();
+    d.set_interface(1, 0).await.unwrap();
+    // SET_LINE_CODING 115200 8N1, GET_LINE_CODING, SET_CONTROL_LINE_STATE (DTR|RTS)
+    let coding = vec![0x00, 0xc2, 0x01, 0x00, 0x00, 0x00, 0x08];
+    d.control_out([0x21, 0x20, 0, 0, 0, 0, 7, 0], coding.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        d.control_in([0xa1, 0x21, 0, 0, 0, 0, 7, 0]).await.unwrap(),
+        coding
+    );
+    d.control_out([0x21, 0x22, 3, 0, 0, 0, 0, 0], Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(dev.control_line_state(), 3);
+    // the modem-status notification arrives on the interrupt endpoint
+    let n = d.transfer_in(3, 16).await.unwrap();
+    assert_eq!(n, [0xa1, 0x20, 0, 0, 0, 0, 2, 0, 3, 0]);
+
+    // 64 KiB through bulk OUT 0x02 / bulk IN 0x81 comes back byte for byte
+    let payload: Vec<u8> = (0..65536u32)
+        .map(|i| (i.wrapping_mul(2654435761) >> 11) as u8)
+        .collect();
+    for chunk in payload.chunks(16384) {
+        d.transfer_out(2, chunk.to_vec()).await.unwrap();
+    }
+    let mut back = Vec::new();
+    while back.len() < payload.len() {
+        back.extend(d.transfer_in(1, 1024).await.unwrap());
+    }
+    assert_eq!(back, payload);
+}
+
+#[tokio::test]
+async fn sim_xbox360_streams_pattern_and_logs_output_packets() {
+    use vt_server::sim::xbox360::{self, Output, Rumble, parse_output, parse_report};
+    let dev = vt_server::sim::Xbox360Device::new("1-1");
+    let h = start(&[], vec![Arc::new(dev.clone())]).await;
+    let d = import(&h, "1-1").await;
+
+    let dd = d.get_device_descriptor().await.unwrap();
+    assert_eq!((dd.vendor_id, dd.product_id), (0x045e, 0x028e));
+    let info = &h.registry.list()[0].info;
+    assert_eq!(
+        (
+            info.interfaces[0].class,
+            info.interfaces[0].subclass,
+            info.interfaces[0].protocol
+        ),
+        (0xff, 0x5d, 0x01)
+    );
+
+    // what xpad sends when input starts
+    let init = d
+        .control_in([0xc1, 0x01, 0x00, 0x01, 0, 0, 20, 0])
+        .await
+        .unwrap();
+    assert_eq!(init, vec![0u8; 20]);
+
+    let mut presses = 0;
+    let mut last_a = false;
+    for counter in 0..45u32 {
+        let raw = d.transfer_in(1, 32).await.unwrap();
+        assert_eq!(raw.len(), 20);
+        let r = parse_report(&raw).expect("report");
+        assert_eq!(r, xbox360::pattern(counter));
+        presses += (r.a && !last_a) as u32;
+        last_a = r.a;
+    }
+    assert_eq!(presses, 2, "A pressed at reports 10 and 30");
+
+    // LED and rumble packets are accepted and decoded
+    assert_eq!(d.transfer_out(1, vec![1, 3, 6]).await.unwrap(), 3);
+    assert_eq!(parse_output(&[1, 3, 6]), Some(Output::Led(6)));
+    let rumble = vec![0, 8, 0, 0xc0, 0x40, 0, 0, 0];
+    assert_eq!(d.transfer_out(1, rumble).await.unwrap(), 8);
+    assert_eq!(dev.last_led(), Some(6));
+    assert_eq!(
+        dev.last_rumble(),
+        Some(Rumble {
+            strong: 0xc0,
+            weak: 0x40
+        })
+    );
+}
+
+/// Regression test: URBs queued back to back on one endpoint (cdc_acm keeps 16 bulk OUT URBs in
+/// flight) must reach the device in submission order. The first version of the engine spawned a
+/// task per URB and called `UsbDevice::submit` inside it, which reordered them under load and
+/// corrupted the stock kernel's `/dev/ttyACM0` loopback.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pipelined_bulk_out_urbs_reach_the_device_in_order() {
+    let h = start(
+        &[],
+        vec![Arc::new(vt_server::sim::CdcAcmDevice::new("1-1"))],
+    )
+    .await;
+    let d = import(&h, "1-1").await;
+    let mut expected = Vec::new();
+    let mut pending = Vec::new();
+    for i in 0..600u32 {
+        let chunk: Vec<u8> = (0..512u32).map(|j| (i * 7 + j) as u8).collect();
+        expected.extend_from_slice(&chunk);
+        pending.push(d.submit(UrbSpec::output(2, chunk)).unwrap());
+    }
+    for p in pending {
+        p.wait().await.unwrap().ok().unwrap();
+    }
+    let mut back = Vec::new();
+    while back.len() < expected.len() {
+        back.extend(d.transfer_in(1, 4096).await.unwrap());
+    }
+    assert_eq!(back.len(), expected.len());
+    let first_bad = back.iter().zip(&expected).position(|(a, b)| a != b);
+    assert_eq!(first_bad, None, "first reordered byte");
+}
+
+/// Counterpart for IN: several bulk IN URBs pending at once (cdc_acm keeps two) must be completed
+/// in submission order, each with the next bytes of the stream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pending_bulk_in_urbs_complete_in_submission_order() {
+    let h = start(
+        &[],
+        vec![Arc::new(vt_server::sim::CdcAcmDevice::new("1-1"))],
+    )
+    .await;
+    let d = import(&h, "1-1").await;
+    for round in 0..20u32 {
+        let pending: Vec<_> = (0..4)
+            .map(|_| d.submit(UrbSpec::input(1, 256)).unwrap())
+            .collect();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let stream: Vec<u8> = (0..1024u32).map(|i| (i + round) as u8).collect();
+        d.transfer_out(2, stream.clone()).await.unwrap();
+        for (i, p) in pending.into_iter().enumerate() {
+            let data = p.wait().await.unwrap().ok().unwrap().data;
+            assert_eq!(
+                data,
+                &stream[i * 256..(i + 1) * 256],
+                "round {round} URB {i}"
+            );
+        }
+    }
+}
+
+/// A real controller completes the URBs of one endpoint in submission order, and `cdc_acm` relies
+/// on it (it keeps two bulk IN URBs pending and appends their data in completion order). A URB
+/// that the backend finishes early must therefore wait for the ones ahead of it on the same
+/// endpoint, without holding up other endpoints.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn replies_on_one_endpoint_are_sent_in_submission_order() {
+    let (dev, probe) = TestDevice::new("1-1");
+    let h = start(&[], vec![dev]).await;
+    let d = import(&h, "1-1").await;
+
+    let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+    let mut seqs = Vec::new();
+    for i in 0..3u32 {
+        let mut spec = UrbSpec::input(3, 16);
+        spec.interval = -1; // completes when the test opens its gate
+        let urb = d.submit(spec).unwrap();
+        seqs.push(urb.seqnum());
+        let done_tx = done_tx.clone();
+        tokio::spawn(async move {
+            urb.wait().await.unwrap();
+            let _ = done_tx.send(i);
+        });
+    }
+    wait_until("all three URBs reached the backend", || {
+        probe.started.load(Ordering::SeqCst) == 3
+    })
+    .await;
+
+    // finish them back to front: nothing may be delivered until the first one is done
+    probe.gate(seqs[2]).notify_one();
+    probe.gate(seqs[1]).notify_one();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), done_rx.recv())
+            .await
+            .is_err(),
+        "a later URB overtook the first one"
+    );
+    // other endpoints are not held up by the stalled head of endpoint 3
+    assert_eq!(d.transfer_out(2, vec![9]).await.unwrap(), 1);
+    probe.gate(seqs[0]).notify_one();
+    // once the head is done, the two behind it follow
+    let mut done = Vec::new();
+    for _ in 0..3 {
+        done.push(
+            tokio::time::timeout(Duration::from_secs(2), done_rx.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    done.sort_unstable();
+    assert_eq!(done, [0, 1, 2]);
+}

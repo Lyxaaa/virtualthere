@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
-use vt_server::sim::{EchoDevice, GamepadDevice};
+use vt_server::sim::{CdcAcmDevice, EchoDevice, GamepadDevice, Xbox360Device};
 use vt_server::{Registry, Server, ServerConfig, ServerEvent};
 
 #[derive(Parser)]
@@ -17,7 +17,7 @@ struct Args {
     /// Only accept clients from this network (repeatable), e.g. 192.168.1.0/24.
     #[arg(long = "allow", value_name = "CIDR")]
     allow: Vec<String>,
-    /// Export a simulated device (repeatable): `echo` or `gamepad`. They get busids 1-1, 1-2, ...
+    /// Export a simulated device (repeatable): `echo`, `gamepad`, `cdc-acm` or `xbox360`. They get busids 1-1, 1-2, ...
     /// in the order given.
     #[arg(long = "sim", value_enum, value_name = "KIND")]
     sim: Vec<SimKind>,
@@ -27,6 +27,8 @@ struct Args {
 enum SimKind {
     Echo,
     Gamepad,
+    CdcAcm,
+    Xbox360,
 }
 
 fn add_sims(registry: &Registry, sims: &[SimKind]) -> Result<()> {
@@ -35,6 +37,8 @@ fn add_sims(registry: &Registry, sims: &[SimKind]) -> Result<()> {
         let device: Arc<dyn vt_usb::UsbDevice> = match kind {
             SimKind::Echo => Arc::new(EchoDevice::new(&busid)),
             SimKind::Gamepad => Arc::new(GamepadDevice::new(&busid)),
+            SimKind::CdcAcm => Arc::new(CdcAcmDevice::new(&busid)),
+            SimKind::Xbox360 => Arc::new(Xbox360Device::new(&busid)),
         };
         registry
             .add(device)
@@ -66,7 +70,9 @@ async fn main() -> Result<()> {
     add_sims(&registry, &args.sim)?;
     add_real_backends(&registry)?;
     if registry.list().is_empty() {
-        tracing::warn!("no devices exported; pass --sim echo|gamepad to export simulated devices");
+        tracing::warn!(
+            "no devices exported; pass --sim echo|gamepad|cdc-acm|xbox360 to export simulated devices"
+        );
     }
 
     let mut events = registry.subscribe();

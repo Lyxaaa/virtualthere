@@ -28,7 +28,7 @@ use futures::future::BoxFuture;
 use tokio::time::Instant;
 use vt_usb::{DeviceInfo, Direction, TransferType, UrbRequest, UrbResult, UsbDevice, status};
 
-use super::common::{ByteQueue, EpSpec, SimCommon, Spec, lock};
+use super::common::{ByteQueue, EpSpec, SimCommon, Spec, Ticket, Turnstile, lock};
 
 pub const VENDOR_ID: u16 = 0x045e;
 pub const PRODUCT_ID: u16 = 0x02fe;
@@ -92,6 +92,7 @@ struct State {
 struct Inner {
     common: SimCommon,
     bulk: ByteQueue,
+    report_turns: Turnstile,
     state: std::sync::Mutex<State>,
     start: Instant,
     interval: Duration,
@@ -157,11 +158,13 @@ impl GamepadDevice {
                     interval: 0,
                 },
             ],
+            custom: None,
         });
         Self {
             inner: Arc::new(Inner {
                 common,
                 bulk: ByteQueue::new(),
+                report_turns: Turnstile::new(),
                 state: std::sync::Mutex::new(State {
                     counter: 0,
                     last_report: None,
@@ -198,46 +201,53 @@ impl Inner {
         }
     }
 
-    async fn handle(&self, urb: UrbRequest) -> UrbResult {
+    /// Everything that does not wait. `submit` runs this before returning its future, so effects
+    /// (queued OUT data, rumble packets, control requests) happen in submission order.
+    fn immediate(&self, urb: &UrbRequest) -> Option<UrbResult> {
         if urb.endpoint == 0 {
-            return self.common.control(&urb);
+            return Some(self.common.control(urb));
         }
         match (urb.endpoint, urb.direction, urb.transfer_type) {
-            (1, Direction::In, TransferType::Interrupt) => {
-                if self.common.is_halted(EP_INT_IN) {
-                    return UrbResult::status(status::STALL);
-                }
-                let mut report = self.next_report().await;
-                if (urb.length as usize) < report.len() {
-                    report.truncate(urb.length as usize);
-                    return UrbResult {
-                        status: status::OVERFLOW,
-                        data: report,
-                        ..Default::default()
-                    };
-                }
-                UrbResult::input(report)
-            }
+            (1, Direction::In, TransferType::Interrupt) => self
+                .common
+                .is_halted(EP_INT_IN)
+                .then(|| UrbResult::status(status::STALL)),
             (1, Direction::Out, TransferType::Interrupt) => {
                 if self.common.is_halted(EP_INT_OUT) {
-                    return UrbResult::status(status::STALL);
+                    return Some(UrbResult::status(status::STALL));
                 }
                 let n = urb.data.len().min(RUMBLE_CAPACITY);
                 lock(&self.state).rumble = Some(urb.data[..n].to_vec());
-                UrbResult::output(urb.data.len() as u32)
+                Some(UrbResult::output(urb.data.len() as u32))
             }
             (4, Direction::Out, TransferType::Bulk) => {
                 self.bulk.push(&urb.data);
-                UrbResult::output(urb.data.len() as u32)
+                Some(UrbResult::output(urb.data.len() as u32))
             }
             (4, Direction::In, TransferType::Bulk) => {
-                if urb.length == 0 {
-                    return UrbResult::input(Vec::new());
-                }
-                UrbResult::input(self.bulk.pop(urb.length as usize).await)
+                (urb.length == 0).then(|| UrbResult::input(Vec::new()))
             }
-            _ => UrbResult::status(status::STALL),
+            _ => Some(UrbResult::status(status::STALL)),
         }
+    }
+
+    /// The IN transfers that wait (only reached when `immediate` returned `None`).
+    async fn wait_in(&self, urb: UrbRequest, ticket: Ticket) -> UrbResult {
+        if urb.endpoint == 1 {
+            ticket.turn().await;
+            let mut report = self.next_report().await;
+            ticket.finish();
+            if (urb.length as usize) < report.len() {
+                report.truncate(urb.length as usize);
+                return UrbResult {
+                    status: status::OVERFLOW,
+                    data: report,
+                    ..Default::default()
+                };
+            }
+            return UrbResult::input(report);
+        }
+        UrbResult::input(self.bulk.pop(ticket, urb.length as usize).await)
     }
 
     fn reset_state(&self) {
@@ -272,8 +282,17 @@ impl UsbDevice for GamepadDevice {
     }
 
     fn submit(&self, urb: UrbRequest) -> BoxFuture<'static, UrbResult> {
+        if let Some(r) = self.inner.immediate(&urb) {
+            return Box::pin(std::future::ready(r));
+        }
+        // take the place in the reader line now, in submission order
+        let ticket = if urb.endpoint == 1 {
+            self.inner.report_turns.ticket()
+        } else {
+            self.inner.bulk.reserve()
+        };
         let inner = self.inner.clone();
-        Box::pin(async move { inner.handle(urb).await })
+        Box::pin(async move { inner.wait_in(urb, ticket).await })
     }
 
     fn set_configuration(&self, value: u8) -> BoxFuture<'_, i32> {

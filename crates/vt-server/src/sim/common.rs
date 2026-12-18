@@ -1,8 +1,8 @@
 //! Descriptor building and standard control request handling shared by the simulated devices.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{BTreeSet, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
 use vt_usb::{DeviceInfo, InterfaceInfo, Speed, UrbRequest, UrbResult, status};
@@ -39,6 +39,16 @@ pub(crate) struct Spec {
     /// Manufacturer, product, serial (string indexes 1..=3).
     pub strings: [String; 3],
     pub endpoints: Vec<EpSpec>,
+    /// A hand-built configuration descriptor for devices with several interfaces or class
+    /// specific descriptors. `None` builds the single-interface default from `endpoints`.
+    pub custom: Option<CustomConfig>,
+}
+
+/// Complete configuration descriptor plus the class triple of each interface (first alt only).
+/// `Spec::endpoints` must still list every endpoint of the configuration.
+pub(crate) struct CustomConfig {
+    pub descriptor: Vec<u8>,
+    pub interfaces: Vec<[u8; 3]>,
 }
 
 fn string_descriptor(s: &str) -> Vec<u8> {
@@ -57,6 +67,7 @@ pub(crate) struct SimCommon {
     config_descriptor: Vec<u8>,
     configured: AtomicU8,
     alt: AtomicU8,
+    num_interfaces: u8,
     halted: Mutex<HashSet<u8>>,
     opened: AtomicBool,
 }
@@ -71,17 +82,23 @@ impl SimCommon {
         dev.extend_from_slice(&spec.bcd_device.to_le_bytes());
         dev.extend_from_slice(&[1, 2, 3, 1]); // iManufacturer, iProduct, iSerialNumber, 1 config
 
-        let total = 9 + 9 + 7 * spec.endpoints.len();
-        let mut cfg = vec![9, 2, total as u8, (total >> 8) as u8, 1, 1, 0, 0x80, 50];
-        cfg.extend_from_slice(&[9, 4, 0, 0, spec.endpoints.len() as u8]);
-        cfg.extend_from_slice(&spec.interface_class);
-        cfg.push(0);
-        for e in &spec.endpoints {
-            cfg.extend_from_slice(&[7, 5, e.address, e.attributes]);
-            cfg.extend_from_slice(&e.max_packet.to_le_bytes());
-            cfg.push(e.interval);
-        }
-        debug_assert_eq!(cfg.len(), total);
+        let (cfg, num_interfaces) = match &spec.custom {
+            Some(c) => (c.descriptor.clone(), c.interfaces.len() as u8),
+            None => {
+                let total = 9 + 9 + 7 * spec.endpoints.len();
+                let mut cfg = vec![9, 2, total as u8, (total >> 8) as u8, 1, 1, 0, 0x80, 50];
+                cfg.extend_from_slice(&[9, 4, 0, 0, spec.endpoints.len() as u8]);
+                cfg.extend_from_slice(&spec.interface_class);
+                cfg.push(0);
+                for e in &spec.endpoints {
+                    cfg.extend_from_slice(&[7, 5, e.address, e.attributes]);
+                    cfg.extend_from_slice(&e.max_packet.to_le_bytes());
+                    cfg.push(e.interval);
+                }
+                debug_assert_eq!(cfg.len(), total);
+                (cfg, 1)
+            }
+        };
 
         Self {
             spec,
@@ -89,6 +106,7 @@ impl SimCommon {
             config_descriptor: cfg,
             configured: AtomicU8::new(1),
             alt: AtomicU8::new(0),
+            num_interfaces,
             halted: Mutex::new(HashSet::new()),
             opened: AtomicBool::new(false),
         }
@@ -119,11 +137,18 @@ impl SimCommon {
             configuration_value: configured,
             num_configurations: 1,
             interfaces: if configured != 0 {
-                vec![InterfaceInfo {
-                    class: self.spec.interface_class[0],
-                    subclass: self.spec.interface_class[1],
-                    protocol: self.spec.interface_class[2],
-                }]
+                let triples = match &self.spec.custom {
+                    Some(c) => c.interfaces.clone(),
+                    None => vec![self.spec.interface_class],
+                };
+                triples
+                    .into_iter()
+                    .map(|t| InterfaceInfo {
+                        class: t[0],
+                        subclass: t[1],
+                        protocol: t[2],
+                    })
+                    .collect()
             } else {
                 Vec::new()
             },
@@ -164,7 +189,7 @@ impl SimCommon {
     }
 
     pub fn set_interface(&self, interface: u8, alt: u8) -> i32 {
-        if !self.is_configured() || interface != 0 || alt != 0 {
+        if !self.is_configured() || interface >= self.num_interfaces || alt != 0 {
             return status::INVALID;
         }
         self.alt.store(alt, Ordering::Release);
@@ -244,7 +269,8 @@ impl SimCommon {
                         _ => UrbResult::status(status::STALL),
                     }
                 }
-                (0x00, 0 | 1) => reply(vec![0, 0]), // bus powered, no remote wakeup / interface
+                (0x00, 0) => reply(vec![0, 0]), // bus powered, no remote wakeup
+                (0x00, 1) if index < self.num_interfaces as u16 => reply(vec![0, 0]),
                 (0x00, 2) => {
                     if self.has_endpoint(index as u8) {
                         reply(vec![self.is_halted(index as u8) as u8, 0])
@@ -253,7 +279,7 @@ impl SimCommon {
                     }
                 }
                 (0x08, 0) => reply(vec![self.configured.load(Ordering::Acquire)]),
-                (0x0a, 1) if index == 0 && self.is_configured() => {
+                (0x0a, 1) if index < self.num_interfaces as u16 && self.is_configured() => {
                     reply(vec![self.alt.load(Ordering::Acquire)])
                 }
                 _ => UrbResult::status(status::STALL),
@@ -275,11 +301,106 @@ impl SimCommon {
     }
 }
 
-/// A byte FIFO whose readers wait until data arrives. Cancel-safe: bytes are taken in the same
-/// poll that completes the wait, so a dropped read never loses data.
+/// Hands out numbered tickets so that IN URBs pending on one endpoint complete in the order they
+/// were submitted (USB processes an endpoint's transfers in order; a client such as `cdc_acm`
+/// keeps several bulk IN URBs queued and expects their data in sequence). Take the ticket with
+/// [`Turnstile::ticket`] in the synchronous part of `UsbDevice::submit`, then `await`
+/// [`Ticket::turn`] in the returned future. Dropping a ticket (URB unlinked) or calling
+/// [`Ticket::finish`] passes the turn on.
+pub(crate) struct Turnstile {
+    shared: Arc<TurnShared>,
+}
+
+struct TurnShared {
+    state: Mutex<TurnState>,
+    notify: Notify,
+}
+
+#[derive(Default)]
+struct TurnState {
+    next: u64,
+    serving: u64,
+    /// Finished or abandoned tickets that are not at the front yet.
+    released: BTreeSet<u64>,
+}
+
+pub(crate) struct Ticket {
+    id: u64,
+    shared: Arc<TurnShared>,
+    released: bool,
+}
+
+impl Turnstile {
+    pub fn new() -> Self {
+        Self {
+            shared: Arc::new(TurnShared {
+                state: Mutex::new(TurnState::default()),
+                notify: Notify::new(),
+            }),
+        }
+    }
+
+    pub fn ticket(&self) -> Ticket {
+        let mut st = lock(&self.shared.state);
+        let id = st.next;
+        st.next += 1;
+        Ticket {
+            id,
+            shared: self.shared.clone(),
+            released: false,
+        }
+    }
+}
+
+impl Ticket {
+    /// Wait until every earlier ticket has finished or been dropped.
+    pub async fn turn(&self) {
+        loop {
+            let notified = self.shared.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if lock(&self.shared.state).serving == self.id {
+                return;
+            }
+            notified.await;
+        }
+    }
+
+    fn release(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        {
+            let mut guard = lock(&self.shared.state);
+            let st = &mut *guard;
+            st.released.insert(self.id);
+            while st.released.remove(&st.serving) {
+                st.serving += 1;
+            }
+        }
+        self.shared.notify.notify_waiters();
+    }
+
+    /// Pass the turn on (also happens on drop).
+    pub fn finish(mut self) {
+        self.release();
+    }
+}
+
+impl Drop for Ticket {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// A byte FIFO whose readers wait until data arrives. Readers are served in ticket order.
+/// Cancel-safe: bytes are taken in the same poll that completes the wait, so a dropped read never
+/// loses data.
 pub(crate) struct ByteQueue {
     queue: Mutex<VecDeque<u8>>,
     notify: Notify,
+    turns: Turnstile,
 }
 
 impl ByteQueue {
@@ -287,6 +408,7 @@ impl ByteQueue {
         Self {
             queue: Mutex::new(VecDeque::new()),
             notify: Notify::new(),
+            turns: Turnstile::new(),
         }
     }
 
@@ -302,8 +424,18 @@ impl ByteQueue {
         lock(&self.queue).clear();
     }
 
-    /// Wait until at least one byte is queued, then take up to `max` bytes.
-    pub async fn pop(&self, max: usize) -> Vec<u8> {
+    pub fn len(&self) -> usize {
+        lock(&self.queue).len()
+    }
+
+    /// Reserve a place in the reader line; call synchronously from `submit`.
+    pub fn reserve(&self) -> Ticket {
+        self.turns.ticket()
+    }
+
+    /// When it is `ticket`'s turn and at least one byte is queued, take up to `max` bytes.
+    pub async fn pop(&self, ticket: Ticket, max: usize) -> Vec<u8> {
+        ticket.turn().await;
         loop {
             let notified = self.notify.notified();
             tokio::pin!(notified);
@@ -312,10 +444,180 @@ impl ByteQueue {
                 let mut q = lock(&self.queue);
                 if !q.is_empty() {
                     let n = max.min(q.len());
-                    return q.drain(..n).collect();
+                    let out = q.drain(..n).collect();
+                    ticket.finish();
+                    return out;
                 }
             }
             notified.await;
         }
+    }
+}
+
+/// A FIFO of whole packets (each delivered by exactly one IN URB), bounded to `cap` packets;
+/// pushing beyond that drops the oldest. Same ordering and cancel-safety as [`ByteQueue`].
+pub(crate) struct PacketQueue {
+    queue: Mutex<VecDeque<Vec<u8>>>,
+    notify: Notify,
+    turns: Turnstile,
+    cap: usize,
+}
+
+impl PacketQueue {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            queue: Mutex::new(VecDeque::new()),
+            notify: Notify::new(),
+            turns: Turnstile::new(),
+            cap,
+        }
+    }
+
+    pub fn push(&self, packet: Vec<u8>) {
+        {
+            let mut q = lock(&self.queue);
+            if q.len() >= self.cap {
+                q.pop_front();
+            }
+            q.push_back(packet);
+        }
+        self.notify.notify_waiters();
+    }
+
+    pub fn clear(&self) {
+        lock(&self.queue).clear();
+    }
+
+    /// Reserve a place in the reader line; call synchronously from `submit`.
+    pub fn reserve(&self) -> Ticket {
+        self.turns.ticket()
+    }
+
+    /// When it is `ticket`'s turn and a packet is queued, take it.
+    pub async fn pop(&self, ticket: Ticket) -> Vec<u8> {
+        ticket.turn().await;
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(p) = lock(&self.queue).pop_front() {
+                ticket.finish();
+                return p;
+            }
+            notified.await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pending_readers_are_served_in_ticket_order() {
+        let q = Arc::new(ByteQueue::new());
+        let mut readers = Vec::new();
+        for _ in 0..8 {
+            let ticket = q.reserve(); // taken in submission order, before the tasks run
+            let q = q.clone();
+            readers.push(tokio::spawn(async move { q.pop(ticket, 4).await }));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        q.push(&(0..32u8).collect::<Vec<_>>());
+        for (i, r) in readers.into_iter().enumerate() {
+            let got = r.await.unwrap();
+            let want: Vec<u8> = (0..4u8).map(|j| i as u8 * 4 + j).collect();
+            assert_eq!(got, want, "reader {i}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dropped_ticket_passes_the_turn_on_without_losing_data() {
+        let q = Arc::new(ByteQueue::new());
+        let first = q.reserve();
+        let second = q.reserve();
+        let third = q.reserve();
+        // the first reader is cancelled (URB unlinked) while it is waiting for data
+        let waiting = tokio::time::timeout(Duration::from_millis(20), q.pop(first, 8)).await;
+        assert!(waiting.is_err());
+        drop(second); // abandoned before it ever ran
+        q.push(&[1, 2, 3]);
+        assert_eq!(q.pop(third, 8).await, [1, 2, 3]);
+        assert_eq!(q.len(), 0);
+    }
+
+    #[tokio::test]
+    async fn packet_queue_is_ordered_and_bounded() {
+        let q = PacketQueue::new(2);
+        q.push(vec![1]);
+        q.push(vec![2]);
+        q.push(vec![3]); // drops the oldest
+        let (a, b) = (q.reserve(), q.reserve());
+        assert_eq!(q.pop(a).await, [2]);
+        assert_eq!(q.pop(b).await, [3]);
+    }
+}
+
+/// Helpers shared by the unit tests of the simulated devices.
+#[cfg(test)]
+pub(crate) mod testutil {
+    use vt_usb::{Direction, TransferType, UrbRequest};
+
+    pub fn urb(
+        endpoint: u8,
+        direction: Direction,
+        transfer_type: TransferType,
+        setup: [u8; 8],
+        data: Vec<u8>,
+        length: u32,
+    ) -> UrbRequest {
+        UrbRequest {
+            seqnum: 1,
+            endpoint,
+            direction,
+            transfer_type,
+            transfer_flags: 0,
+            length,
+            setup,
+            data,
+            interval: 0,
+            start_frame: 0,
+            iso_packets: Vec::new(),
+        }
+    }
+
+    pub fn setup(bm: u8, req: u8, value: u16, index: u16, length: u16) -> [u8; 8] {
+        let (v, i, l) = (
+            value.to_le_bytes(),
+            index.to_le_bytes(),
+            length.to_le_bytes(),
+        );
+        [bm, req, v[0], v[1], i[0], i[1], l[0], l[1]]
+    }
+
+    /// Walk a configuration descriptor and check its structure. Returns
+    /// `(bNumInterfaces, [(descriptor type, bytes)])`.
+    pub fn walk_descriptors(cfg: &[u8]) -> Vec<(u8, Vec<u8>)> {
+        assert!(
+            cfg.len() >= 9 && cfg[0] == 9 && cfg[1] == 2,
+            "config header"
+        );
+        assert_eq!(
+            u16::from_le_bytes([cfg[2], cfg[3]]) as usize,
+            cfg.len(),
+            "wTotalLength is exact"
+        );
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < cfg.len() {
+            let len = cfg[i] as usize;
+            assert!(len >= 2 && i + len <= cfg.len(), "descriptor at {i} fits");
+            out.push((cfg[i + 1], cfg[i..i + len].to_vec()));
+            i += len;
+        }
+        assert_eq!(i, cfg.len());
+        out
     }
 }
