@@ -21,6 +21,7 @@ use crate::logbuf;
 pub struct Engine {
     rt: Runtime,
     inner: Mutex<Inner>,
+    busids: Mutex<BusidAllocator>,
     shared: Arc<Shared>,
 }
 
@@ -35,7 +36,6 @@ struct Shared {
 struct Inner {
     running: Option<Running>,
     devices: HashMap<String, Exported>,
-    busids: BusidAllocator,
 }
 
 struct Running {
@@ -93,6 +93,7 @@ impl Engine {
             Engine {
                 rt,
                 inner: Mutex::new(Inner::default()),
+                busids: Mutex::new(BusidAllocator::default()),
                 shared: Arc::new(Shared::default()),
             }
         })
@@ -229,38 +230,50 @@ impl Engine {
 
     fn add_device_inner(&self, fd: OwnedFd, label: &str) -> Result<String, String> {
         let _enter = self.rt.enter();
-        let mut inner = lock(&self.inner);
-        let Some(running) = &inner.running else {
-            return Err("server is not running".into());
+        // Snapshot under the lock, then probe the device *without* it: probing does control
+        // transfers (up to a second each) and the UI polls `status_json` from the main thread.
+        let (registry, live) = {
+            let inner = lock(&self.inner);
+            let Some(running) = &inner.running else {
+                return Err("server is not running".into());
+            };
+            let live: Vec<String> = inner
+                .devices
+                .values()
+                .filter(|e| !e.dev.is_gone())
+                .map(|e| e.key.clone())
+                .collect();
+            (running.registry.clone(), live)
         };
-        let registry = running.registry.clone();
 
         // Decide the busid once the device is identified: stable per VID/PID/serial.
         let mut chosen_key = String::new();
-        let live: Vec<(String, bool)> = inner
-            .devices
-            .values()
-            .map(|e| (e.key.clone(), !e.dev.is_gone()))
-            .collect();
-        let busids = &mut inner.busids;
         let dev = UsbfsDevice::from_fd_with(fd, label, |id| {
             let base = identity_key(id.vendor_id, id.product_id, id.serial.as_deref());
-            // Two identical devices without distinguishing serials: second one gets its own key.
             let mut key = base.clone();
-            let mut n = 2;
-            while live.iter().any(|(k, alive)| *k == key && *alive) {
-                key = format!("{base}#{n}");
-                n += 1;
+            if id.serial.is_none() {
+                // Identical devices without a serial cannot be told apart: a second live one
+                // gets its own key (and busid). With a serial, the same key is the same device
+                // re-appearing, and it replaces its stale export below.
+                let mut n = 2;
+                while live.contains(&key) {
+                    key = format!("{base}#{n}");
+                    n += 1;
+                }
             }
             chosen_key = key.clone();
-            busids.busid_for(&key)
+            lock(&self.busids).busid_for(&key)
         })
         .map_err(|e| format!("cannot use the USB device: {e}"))?;
         let busid = dev.busid().to_string();
 
+        let mut inner = lock(&self.inner);
+        if inner.running.is_none() {
+            return Err("server was stopped".into());
+        }
         // The same device re-appeared before the old export was removed: replace it.
         if let Some(old) = inner.devices.remove(&busid) {
-            registry.remove(&busid);
+            let _ = catch_unwind(AssertUnwindSafe(|| registry.remove(&busid)));
             let d = old.dev;
             self.rt.spawn(async move { d.close().await });
         }

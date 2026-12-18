@@ -3,3 +3,110 @@
 # VirtualThere
 
 Created in [T3 Code](https://t3.codes).
+
+## Android server (no root)
+
+An unrooted Android (TV) box can export a USB device over USB/IP using only the normal Android
+USB host API. The app asks Android for permission, hands the resulting usbfs file descriptor to a
+Rust library (`crates/vt-android`, backend `crates/vt-backend-usbfs`) and serves the standard
+USB/IP protocol on TCP 3240, so stock clients work, in particular
+[usbip-win2](https://github.com/vadimgrn/usbip-win2) on Windows.
+
+Target setup: Homatics Box R 4K Plus (Amlogic S905X4, Android TV 11/12/14) sharing a Microsoft
+Xbox Wireless Adapter (`045e:02e6` / `045e:02fe`) with a Windows gaming PC. Research notes:
+[docs/research-xbox-android.md](docs/research-xbox-android.md).
+
+### Install
+
+Build the APK (needs the Rust Android targets, `cargo-ndk`, the Android SDK/NDK and a JDK):
+
+```sh
+scripts/build-apk.sh        # writes dist/virtualthere-server.apk, signed with a local key
+```
+
+`dist/virtualthere-server.apk` is also committed. It is signed with a locally generated key
+(`android/signing/`, git-ignored): fine for sideloading, and later updates must be signed with
+the same key. Contains native libraries for `arm64-v8a`, `armeabi-v7a` (many Amlogic images run a
+32-bit userspace) and `x86_64`.
+
+Sideload it, either way:
+
+```sh
+adb connect <box-ip>:5555           # enable Developer options > USB/Network debugging first
+adb install -r dist/virtualthere-server.apk
+```
+
+or copy the APK to the box (USB stick, a file manager app) and open it; allow "Install unknown
+apps" for that file manager when Android asks.
+
+### Share the adapter
+
+1. Open **VirtualThere Server** from the launcher. The server starts at once (a foreground
+   service with a notification keeps it running when you leave the app). The box's IP address
+   and port are shown at the top.
+2. Plug the Xbox Wireless Adapter into the box. Android may offer to open VirtualThere: choose it
+   and tick **Use by default for this USB device**; then permission is remembered for this device.
+3. In the app, select the device with the remote and press **Share**. Answer the Android USB
+   permission dialog with **OK** (again tick *Use by default* if shown). The device shows
+   `Shared as busid 1-NN`; the exact commands for Windows are displayed in the app.
+4. **Auto** (turned on by Share) re-shares the device whenever it re-attaches, for example if the
+   adapter re-enumerates after its firmware upload. The busid stays the same for the same
+   VID/PID/serial, so the same `attach` command keeps working. If Android asks for permission
+   again after a re-enumeration, answer it once more (or use *Use by default*).
+5. **Diagnose** (only on devices that are not shared) runs every ioctl the server needs (read
+   descriptors, `GET_SPEED`, claim/release each interface, `GET_STATUS`, an asynchronous
+   `SUBMITURB`/`REAPURB` round trip, optionally `SETINTERFACE` to alt 0) and shows the errno of
+   each step. Run it first on a new box and keep the output when something does not work.
+
+**Start on boot** (button in the app) starts the service after a reboot or an app update. Android
+12+ restricts starting foreground services from the background; if the system refuses, the app
+posts a notification instead, and opening the app starts the server. If your box does not start it
+on boot, open the app once after power-up. The USB permission is also needed again unless you
+chose *Use by default*.
+
+### On the Windows PC
+
+1. Install the signed release from
+   [github.com/vadimgrn/usbip-win2](https://github.com/vadimgrn/usbip-win2/releases) (x64 release
+   installer; it ships a signed driver, no test-signing needed).
+2. In a terminal (the installer puts `usbip.exe` on the PATH):
+
+   ```bat
+   usbip.exe list -r <box-ip>
+   usbip.exe attach -r <box-ip> -b <busid>
+   ```
+
+   `<busid>` is the one shown in the app (for example `1-37`). `usbip.exe detach -p <port>` (see
+   `usbip.exe port`) releases it again. usbip-win2 also has a GUI.
+3. Use the adapter as if it were plugged into the PC. Keep the box on wired Ethernet for the
+   lowest latency; USB/IP has no authentication or encryption, so use a trusted LAN (or the
+   "Allowed client networks" setting).
+
+### Troubleshooting
+
+* "This device does not declare USB host support": the box may still have working host ports, run
+  **Diagnose**.
+* `openDevice returned null`: permission was revoked or the device re-enumerated; press Share.
+* Diagnose shows `EACCES`/`EPERM` on a step: the vendor kernel or SELinux policy blocks that
+  ioctl. Send the report; which step fails decides what can be done.
+* The in-app **Log** and `adb logcat -s VirtualThere` show the server log.
+
+### What is not tested yet
+
+Everything below needs the real hardware. The code paths exist, but none of this has been run:
+
+* **Real usbfs on Android.** The ioctl layer (`crates/vt-backend-usbfs/src/sys.rs`) is verified
+  against the kernel header numbers and a fake kernel (URB lifecycle: submit, complete,
+  discard before/after completion, device gone), but never against an actual usbfs node on an
+  Android kernel. Whether SELinux or the Amlogic kernel allows `SUBMITURB`, `REAPURBNDELAY`,
+  `DISCONNECT_CLAIM`, `RESET`, `SETCONFIGURATION` for an app is exactly what **Diagnose** tells you.
+* **The Xbox Wireless Adapter itself**, including its firmware upload, re-enumeration behaviour,
+  and whether the usbip-win2 driver on Windows accepts it (usbip-win2 has a report of an Xbox
+  controller attaching without working input).
+* **The USB/IP server engine**, `vt-server`, is being implemented separately; this app compiles
+  against its API only.
+* The app UI has been compiled and the APK inspected, but not run on a TV or phone; D-pad focus
+  behaviour in particular is untested.
+* Isochronous transfers are not implemented (they complete with `-EOPNOTSUPP`); audio and headset
+  features of the adapter will not work yet.
+* Latency has not been measured.
