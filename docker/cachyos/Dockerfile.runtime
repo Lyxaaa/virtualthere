@@ -1,0 +1,12 @@
+# syntax=docker/dockerfile:1
+#
+# CachyOS image with the freshly built virtualthere package installed through pacman, plus the
+# stock `usbip` tools for interoperability checks. Build context: a directory holding the
+# *.pkg.tar.zst (see scripts/cachyos-e2e.sh).
+FROM cachyos/cachyos:latest
+# pacman's hook sandbox needs privileges an unprivileged container lacks; without the hooks
+# (systemd-sysusers, udev) the package would not get its user and group.
+RUN sed -i '/^\[options\]/a DisableSandboxNetwork' /etc/pacman.conf \
+    && pacman -Syu --noconfirm --needed usbip && rm -rf /var/cache/pacman/pkg/*
+COPY *.pkg.tar.zst /tmp/pkg/
+RUN pacman -U --noconfirm /tmp/pkg/*.pkg.tar.zst && rm -rf /tmp/pkg /var/cache/pacman/pkg/*

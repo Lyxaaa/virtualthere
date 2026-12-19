@@ -1,0 +1,16 @@
+# Let VirtualThere export USB devices without root.
+#
+#  - GROUP="virtualthere", MODE="0660": the virtualthere-server service (user `virtualthere`) and
+#    anyone in that group (sudo usermod -aG virtualthere $USER) can open the device node.
+#  - TAG+="uaccess": systemd-logind also gives the user logged in at the seat an ACL, so
+#    `virtualthere-server --usb 045e:02fe` just works from a desktop session.
+#
+# Add a block like these for any other device you want to export (lsusb shows the ids), then:
+#   sudo udevadm control --reload && sudo udevadm trigger --subsystem-match=usb
+
+# Xbox Wireless Adapter for Windows
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="045e", ATTR{idProduct}=="02fe", GROUP="virtualthere", MODE="0660", TAG+="uaccess"
+# Xbox Wireless Adapter for Windows (first generation)
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="045e", ATTR{idProduct}=="02e6", GROUP="virtualthere", MODE="0660", TAG+="uaccess"
+# Xbox Wireless Adapter for Windows (alternate id)
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTR{idVendor}=="045e", ATTR{idProduct}=="02f9", GROUP="virtualthere", MODE="0660", TAG+="uaccess"

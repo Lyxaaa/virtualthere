@@ -1,0 +1,8 @@
+# Copy to /etc/virtualthere/attach/<name>.conf, then:
+#   sudo systemctl enable --now virtualthere-attach@<name>
+# The device stays attached: it is reattached after server restarts and network drops.
+#
+# The USB/IP server, host or host:port (default port 3240).
+REMOTE=192.168.1.50
+# The device's busid on that server: virtualthere list -r 192.168.1.50
+BUSID=1-1

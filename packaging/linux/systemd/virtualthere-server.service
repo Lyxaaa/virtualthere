@@ -1,0 +1,50 @@
+[Unit]
+Description=VirtualThere USB/IP server
+Documentation=file:///usr/share/doc/virtualthere/SETUP-cachyos.md
+After=network-online.target
+Wants=network-online.target
+# A bad --usb spec or a permission problem at start is a configuration error: stop retrying
+# after a few quick failures instead of looping forever.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=virtualthere
+Group=virtualthere
+# VIRTUALTHERE_ARGS="--usb 045e:02fe --allow 192.168.1.0/24"
+EnvironmentFile=-/etc/virtualthere/server.conf
+ExecStart=/usr/bin/virtualthere-server $VIRTUALTHERE_ARGS
+Restart=on-failure
+RestartSec=3
+UMask=0077
+
+# Hardening. The service needs the network, /sys (read) and the USB device nodes; udev gives
+# those nodes to group `virtualthere` (see 70-virtualthere.rules).
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# PrivateDevices would hide /dev/bus/usb; allow only the USB device nodes instead.
+DevicePolicy=closed
+DeviceAllow=char-usb_device rw
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+pkgbase = virtualthere-git
+	pkgdesc = USB/IP server and client: share USB devices, e.g. an Xbox Wireless Adapter, over the network
+	pkgver = 0.1.0
+	pkgrel = 1
+	url = https://github.com/Lyxaaa/virtualthere
+	install = virtualthere.install
+	arch = x86_64
+	arch = aarch64
+	license = MIT OR Apache-2.0
+	makedepends = cargo
+	depends = glibc
+	depends = gcc-libs
+	optdepends = usbip: stock USB/IP tools (usbip list/port), not required
+	optdepends = xone-dkms: driver for the Xbox Wireless Adapter on the client PC (CachyOS repo, AUR on Arch)
+	optdepends = xone-dongle-firmware: firmware for the Xbox Wireless Adapter
+	optdepends = ufw: firewall, profile "VirtualThere" opens TCP 3240
+	optdepends = firewalld: firewall, service "virtualthere" opens TCP 3240
+	provides = virtualthere=0.1.0
+	conflicts = virtualthere
+	options = !lto
+	backup = etc/virtualthere/server.conf
+
+pkgname = virtualthere-git

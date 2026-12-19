@@ -1,14 +1,17 @@
 //! `virtualthere-server`: export USB devices over USB/IP.
 
+use std::io;
 use std::net::SocketAddr;
-use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
-use vt_backend_usbfs::{LinuxUsbEntry, UsbfsDevice, list_linux_devices, parse_usbfs_path};
+use vt_backend_usbfs::{LinuxUsbEntry, UsbfsDevice, list_linux_devices};
+use vt_cli::export::{self, Exporter};
 use vt_server::sim::{CdcAcmDevice, EchoDevice, GamepadDevice, Xbox360Device};
 use vt_server::{Registry, Server, ServerConfig, ServerEvent};
+use vt_usb::UsbDevice;
 
 #[derive(Parser)]
 #[command(version, about = "VirtualThere USB/IP server")]
@@ -26,8 +29,14 @@ struct Args {
     /// Export a real USB device through Linux usbfs (repeatable). SPEC is a sysfs busid
     /// (`1-2`, `3-1.4`), a `VID:PID` pair in hex (`045e:02fe`) or a `/dev/bus/usb/BBB/DDD` path.
     /// No root needed when a udev rule gives this user read/write access to the device node.
+    /// The server keeps running while the device is absent and exports it again whenever it is
+    /// plugged back in (a `VID:PID` spec keeps the busid it was first exported under).
     #[arg(long = "usb", value_name = "SPEC")]
     usb: Vec<String>,
+    /// How often to look for `--usb` devices that were plugged in, unplugged or replugged
+    /// (seconds; 0 turns hotplug tracking off).
+    #[arg(long, value_name = "SECS", default_value_t = 2)]
+    rescan: u64,
     /// List the local USB devices that `--usb` can export, then exit.
     #[arg(long)]
     list_usb: bool,
@@ -57,70 +66,41 @@ fn add_sims(registry: &Registry, sims: &[SimKind]) -> Result<()> {
     Ok(())
 }
 
-/// Resolve one `--usb` SPEC to the local device it names.
-fn resolve_usb(spec: &str, devices: &[LinuxUsbEntry]) -> Result<LinuxUsbEntry> {
-    if spec.starts_with('/') {
-        let (bus, dev) = parse_usbfs_path(Path::new(spec))
-            .with_context(|| format!("{spec} is not a /dev/bus/usb/BBB/DDD path"))?;
-        return devices
-            .iter()
-            .find(|e| e.busnum == bus && e.devnum == dev)
-            .cloned()
-            .with_context(|| format!("no USB device at {spec}"));
-    }
-    if let Some((v, p)) = spec.split_once(':') {
-        let vid = u16::from_str_radix(v, 16).with_context(|| format!("bad vendor id in {spec}"))?;
-        let pid =
-            u16::from_str_radix(p, 16).with_context(|| format!("bad product id in {spec}"))?;
-        let mut found = devices
-            .iter()
-            .filter(|e| e.vendor_id == vid && e.product_id == pid);
-        let first = found
-            .next()
-            .with_context(|| format!("no USB device {vid:04x}:{pid:04x} connected"))?;
-        if found.next().is_some() {
-            bail!("several {vid:04x}:{pid:04x} devices are connected; pick one by busid");
-        }
-        return Ok(first.clone());
-    }
-    devices
-        .iter()
-        .find(|e| e.busid == spec)
-        .cloned()
-        .with_context(|| format!("no USB device with busid {spec} (try --list-usb)"))
+/// Open one local device for export through usbfs.
+fn open_usbfs(entry: &LinuxUsbEntry, busid: &str) -> io::Result<Arc<dyn UsbDevice>> {
+    let device = UsbfsDevice::open_path_as(&entry.path, busid, entry.label())?;
+    Ok(Arc::new(device))
 }
 
-/// Export the real devices named by `--usb` through the usbfs backend.
-fn add_real_backends(registry: &Registry, specs: &[String]) -> Result<()> {
-    if specs.is_empty() {
-        return Ok(());
-    }
+/// Parse the `--usb` specs and export what is connected now. Devices that are missing, or that
+/// come and go later, are handled by [`rescan_forever`].
+fn start_real_backends(registry: &Registry, specs: &[String]) -> Result<Exporter> {
     let devices = list_linux_devices();
-    for spec in specs {
-        let entry = resolve_usb(spec, &devices)?;
-        if entry.is_hub() {
-            bail!(
-                "{} is a USB hub; export the devices behind it instead",
-                entry.busid
-            );
+    let specs = specs
+        .iter()
+        .map(|s| export::parse_spec(s, &devices))
+        .collect::<Result<Vec<_>>>()?;
+    let mut exporter = Exporter::new(specs);
+    exporter.reconcile(registry, &devices, &mut open_usbfs, true)?;
+    Ok(exporter)
+}
+
+/// Poll sysfs and re-export devices as they are plugged, unplugged and replugged.
+async fn rescan_forever(registry: Registry, mut exporter: Exporter, every: Duration) {
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await; // the first tick is immediate; start_real_backends just scanned
+    loop {
+        tick.tick().await;
+        let devices = match tokio::task::spawn_blocking(list_linux_devices).await {
+            Ok(d) => d,
+            Err(_) => continue,
+        };
+        // UsbfsDevice::open_path_as needs the runtime this task runs on.
+        if let Err(e) = exporter.reconcile(&registry, &devices, &mut open_usbfs, false) {
+            tracing::warn!("rescan failed: {e:#}");
         }
-        let device = UsbfsDevice::open_path_as(&entry.path, &entry.busid, entry.label())
-            .with_context(|| {
-                format!(
-                    "cannot open {} ({}). Without root, add a udev rule such as\n  \
-                     SUBSYSTEM==\"usb\", ATTR{{idVendor}}==\"{:04x}\", ATTR{{idProduct}}==\"{:04x}\", MODE=\"0660\", GROUP=\"plugdev\"\n\
-                     and make sure this user is in that group",
-                    entry.path,
-                    entry.label(),
-                    entry.vendor_id,
-                    entry.product_id
-                )
-            })?;
-        registry
-            .add(Arc::new(device))
-            .with_context(|| format!("cannot export {}", entry.busid))?;
     }
-    Ok(())
 }
 
 fn print_local_devices() {
@@ -152,6 +132,21 @@ fn print_local_devices() {
     }
 }
 
+/// Resolves on SIGINT or SIGTERM (systemd stops services with SIGTERM).
+async fn termination() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     vt_cli::init_tracing("info");
@@ -167,8 +162,15 @@ async fn main() -> Result<()> {
     });
     let registry = server.registry();
     add_sims(&registry, &args.sim)?;
-    add_real_backends(&registry, &args.usb)?;
-    if registry.list().is_empty() {
+    let exporter = start_real_backends(&registry, &args.usb)?;
+    if !exporter.is_empty() && args.rescan > 0 {
+        tokio::spawn(rescan_forever(
+            registry.clone(),
+            exporter,
+            Duration::from_secs(args.rescan),
+        ));
+    }
+    if registry.list().is_empty() && args.usb.is_empty() {
         tracing::warn!(
             "no devices exported; pass --usb SPEC to export a real device or --sim echo|gamepad|cdc-acm|xbox360 for a simulated one"
         );
@@ -207,7 +209,7 @@ async fn main() -> Result<()> {
 
     tokio::select! {
         r = server.run() => r,
-        _ = tokio::signal::ctrl_c() => {
+        () = termination() => {
             tracing::info!("shutting down");
             Ok(())
         }

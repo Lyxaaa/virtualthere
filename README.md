@@ -7,6 +7,7 @@ Created in [T3 Code](https://t3.codes).
 > **Setting up the real thing** (Android TV box sharing an Xbox Wireless Adapter with a Windows PC)?
 > Start with [docs/SETUP-homatics-windows11.md](docs/SETUP-homatics-windows11.md); the PowerShell kit
 > that automates the PC side lives in [setup/windows](setup/windows/README.md).
+> A CachyOS or Arch PC as the client (or as the server)? See [docs/SETUP-cachyos.md](docs/SETUP-cachyos.md).
 
 ## Quick start (containers)
 
@@ -62,6 +63,32 @@ busids `1-1`, `1-2`, ... in order). On a Linux machine with the `vhci-hcd` kerne
 `sudo virtualthere attach -r HOST -b BUSID` hands an imported device to the kernel (like
 `usbip attach`) and `sudo virtualthere detach -p PORT` releases it; stock `usbip` and usbip-win2
 clients work against the server too.
+
+More on Linux:
+
+* `--usb SPEC` exports a real device through usbfs (`VID:PID`, sysfs busid or `/dev/bus/usb` path;
+  `virtualthere-server --list-usb` shows candidates). The device does not have to be plugged in at
+  start: the server keeps running and exports it whenever it appears, again after every replug
+  (`--rescan SECS`, default 2).
+* `sudo virtualthere watch -r HOST -b BUSID` attaches like `attach` and then keeps the device
+  attached: when the server restarts, the network drops or the device is replugged, it reattaches
+  (1 s backoff doubling up to 30 s, forever); SIGTERM/SIGINT detach it and exit 0.
+* `virtualthere doctor [--role client|server] [-r HOST]` checks `vhci-hcd`, permissions, whether an
+  attached Xbox Wireless Adapter has a driver (it needs `xone`, not `xpad`) and the firewall, and
+  says how to fix each finding. It never needs root.
+
+### CachyOS / Arch
+
+[packaging/arch](packaging/arch/PKGBUILD) builds the whole workspace into a package
+(`cd packaging/arch && makepkg -si`) with the systemd units (`virtualthere-server.service`,
+`virtualthere-attach@.service`), a `virtualthere` user and group, a udev rule, `vhci-hcd` autoload and
+ufw/firewalld definitions for TCP 3240. Setup for both roles, `xone` for the Xbox Wireless Adapter and
+troubleshooting: [docs/SETUP-cachyos.md](docs/SETUP-cachyos.md). The CachyOS tests:
+
+```sh
+scripts/cachyos-e2e.sh          # makepkg in a CachyOS container, install, server + client containers, stock usbip
+scripts/kernel-e2e.sh KERNEL=cachyos   # real linux-cachyos / linux-cachyos-lts kernels in QEMU (see below)
+```
 
 ## Android server (no root)
 
@@ -187,6 +214,14 @@ QEMU (software emulation, no KVM or privileges needed), imports a device with th
 ```sh
 scripts/kernel-e2e.sh    # builds both images, runs both guests, exits 0 only if everything passes
 ```
+
+`KERNEL=cachyos scripts/kernel-e2e.sh` (or `scripts/kernel-e2e-cachyos.sh`) does the same with the
+real `linux-cachyos` and `linux-cachyos-lts` kernels and their own zstd-compressed modules, CachyOS
+userspace and a CachyOS-built server. Each guest attaches the devices with `virtualthere attach`
+(which loads `vhci-hcd` itself), checks stock `usbip port` shows them, repeats with the stock
+`usbip attach`, runs the cdc_acm and xpad checks through each, then runs `virtualthere watch` while
+the script restarts the server container: the guest must see the device drop, come back, pass the
+loopback again and exit 0 on SIGTERM. `KERNELS=linux-cachyos` limits it to one kernel.
 
 It also requires the server log to show each import coming from the IP of the client container,
 and to contain the kernel's CDC class requests, the `xpad` LED packet and the rumble packet. To run

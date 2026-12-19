@@ -1,8 +1,11 @@
 //! Shared pieces of the `virtualthere` and `virtualthere-server` binaries.
 
+pub mod doctor;
+pub mod export;
 pub mod lsusb;
 pub mod probe;
 pub mod vhci;
+pub mod watch;
 
 use anyhow::{Context, Result};
 

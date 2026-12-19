@@ -1,0 +1,90 @@
+# Builds VirtualThere from the checkout this file lives in (packaging/arch inside the repo):
+#
+#   cd packaging/arch && makepkg -si
+#
+# It packages the working tree as it is, so it is a "-git" style package without a source download.
+# Maintainer: VirtualThere contributors
+
+pkgname=virtualthere-git
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='USB/IP server and client: share USB devices, e.g. an Xbox Wireless Adapter, over the network'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Lyxaaa/virtualthere'
+license=('MIT OR Apache-2.0')
+depends=('glibc' 'gcc-libs')
+makedepends=('cargo')
+optdepends=(
+  'usbip: stock USB/IP tools (usbip list/port), not required'
+  'xone-dkms: driver for the Xbox Wireless Adapter on the client PC (CachyOS repo, AUR on Arch)'
+  'xone-dongle-firmware: firmware for the Xbox Wireless Adapter'
+  'ufw: firewall, profile "VirtualThere" opens TCP 3240'
+  'firewalld: firewall, service "virtualthere" opens TCP 3240'
+)
+provides=("${pkgname%-git}=${pkgver}")
+conflicts=("${pkgname%-git}")
+backup=('etc/virtualthere/server.conf')
+install=virtualthere.install
+# Everything comes from the checkout (VT_SRC overrides its location); Cargo.lock pins the crates.
+source=()
+sha256sums=()
+options=('!lto')
+
+_root="${VT_SRC:-$(realpath -- "$PWD/../..")}"
+
+pkgver() {
+  local v
+  v=$(sed -n 's/^version = "\(.*\)"/\1/p' "$_root/Cargo.toml" | head -n1)
+  if n=$(git -C "$_root" rev-list --count HEAD 2>/dev/null) &&
+    h=$(git -C "$_root" rev-parse --short HEAD 2>/dev/null); then
+    printf '%s.r%s.g%s' "$v" "$n" "$h"
+  else
+    printf '%s' "$v"
+  fi
+}
+
+prepare() {
+  cd "$_root"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo fetch --locked --target "$(rustc --print host-tuple)"
+}
+
+build() {
+  cd "$_root"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo build --frozen --release -p vt-cli
+}
+
+check() {
+  cd "$_root"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR="$srcdir/target"
+  cargo test --frozen --workspace
+}
+
+package() {
+  cd "$_root"
+  local l=packaging/linux
+
+  install -Dm755 -t "$pkgdir/usr/bin" \
+    "$srcdir/target/release/virtualthere" \
+    "$srcdir/target/release/virtualthere-server"
+
+  install -Dm644 -t "$pkgdir/usr/lib/systemd/system" \
+    $l/systemd/virtualthere-server.service \
+    "$l/systemd/virtualthere-attach@.service"
+  install -Dm644 $l/sysusers.d/virtualthere.conf "$pkgdir/usr/lib/sysusers.d/virtualthere.conf"
+  install -Dm644 $l/modules-load.d/virtualthere.conf "$pkgdir/usr/lib/modules-load.d/virtualthere.conf"
+  install -Dm644 $l/udev/70-virtualthere.rules "$pkgdir/usr/lib/udev/rules.d/70-virtualthere.rules"
+  install -Dm644 $l/ufw/virtualthere "$pkgdir/etc/ufw/applications.d/virtualthere"
+  install -Dm644 $l/firewalld/virtualthere.xml "$pkgdir/usr/lib/firewalld/services/virtualthere.xml"
+
+  install -Dm644 $l/config/server.conf "$pkgdir/etc/virtualthere/server.conf"
+  # one NAME.conf per device for virtualthere-attach@NAME.service; the example is not used as is
+  install -Dm644 $l/config/attach.conf.example "$pkgdir/etc/virtualthere/attach/example.conf.example"
+
+  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md docs/SETUP-cachyos.md
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE-MIT LICENSE-APACHE
+}
