@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<service>
+  <short>VirtualThere</short>
+  <description>VirtualThere USB/IP server: share USB devices over the network (TCP 3240).</description>
+  <port protocol="tcp" port="3240"/>
+</service>

@@ -1,10 +1,13 @@
 //! `virtualthere`: userspace USB/IP client tool.
 
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use vt_cli::doctor::{self, Role};
 use vt_cli::probe::{self, TestKind};
+use vt_cli::watch::{self, WatchConfig};
 use vt_cli::{lsusb, normalize_remote, vhci};
 
 #[derive(Parser)]
@@ -46,11 +49,58 @@ enum Cmd {
         #[arg(short, long)]
         busid: String,
     },
+    /// Linux only: attach a device and keep it attached: reattach (1 s, doubling up to 30 s,
+    /// forever) after a server restart, network loss or a replug on the server. SIGTERM or
+    /// SIGINT detaches it and exits 0. Needs root and vhci-hcd (loaded with modprobe if missing).
+    Watch {
+        #[arg(short, long)]
+        remote: String,
+        #[arg(short, long)]
+        busid: String,
+        /// First retry delay in seconds (doubles up to --max-backoff).
+        #[arg(long, value_name = "SECS", default_value_t = 1)]
+        min_backoff: u64,
+        /// Longest retry delay in seconds.
+        #[arg(long, value_name = "SECS", default_value_t = 30)]
+        max_backoff: u64,
+    },
+    /// Check this machine for what USB/IP needs (vhci-hcd, permissions, drivers for an attached
+    /// Xbox Wireless Adapter, firewall) and say how to fix each problem. Never needs root.
+    Doctor {
+        /// Which side to check: the machine that attaches devices, the one that exports them, or both.
+        #[arg(long, value_enum, default_value = "both")]
+        role: DoctorRole,
+        /// Also check that this server answers.
+        #[arg(short, long)]
+        remote: Option<String>,
+    },
     /// Linux only: detach a vhci_hcd port.
     Detach {
         #[arg(short, long)]
         port: u32,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum DoctorRole {
+    Client,
+    Server,
+    Both,
+}
+
+/// Resolves on SIGTERM or SIGINT.
+async fn termination() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let (Ok(mut term), Ok(mut int)) = (
+        signal(SignalKind::terminate()),
+        signal(SignalKind::interrupt()),
+    ) else {
+        return std::future::pending().await;
+    };
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = int.recv() => {}
+    }
 }
 
 async fn run(args: Args) -> Result<()> {
@@ -133,6 +183,46 @@ async fn run(args: Args) -> Result<()> {
             );
             Ok(())
         }
+        Cmd::Watch {
+            remote,
+            busid,
+            min_backoff,
+            max_backoff,
+        } => {
+            if !cfg!(target_os = "linux") {
+                bail!("watch is only available on Linux (vhci_hcd)");
+            }
+            let mut cfg = WatchConfig::new(remote, busid);
+            cfg.backoff_min = Duration::from_secs(min_backoff.max(1));
+            cfg.backoff_max = Duration::from_secs(max_backoff.max(min_backoff.max(1)));
+            watch::run(cfg, termination()).await
+        }
+        Cmd::Doctor { role, remote } => {
+            let role = match role {
+                DoctorRole::Client => Role::Client,
+                DoctorRole::Server => Role::Server,
+                DoctorRole::Both => Role::Both,
+            };
+            let mut findings = doctor::run(&doctor::Env::real(), role);
+            if let Some(remote) = remote {
+                let result = async {
+                    let mut stream = vt_cli::connect(&remote)
+                        .await
+                        .map_err(|e| format!("{e:#}"))?;
+                    vt_client::list_devices_on(&mut stream)
+                        .await
+                        .map(|d| d.len())
+                        .map_err(|e| format!("{e:#}"))
+                }
+                .await;
+                findings.push(doctor::remote_finding(&remote, result));
+            }
+            print!("{}", doctor::render(&findings));
+            if doctor::has_failures(&findings) {
+                bail!("doctor found problems (see above)");
+            }
+            Ok(())
+        }
         Cmd::Detach { port } => {
             if !cfg!(target_os = "linux") {
                 bail!("detach is only available on Linux (vhci_hcd)");
@@ -146,8 +236,14 @@ async fn run(args: Args) -> Result<()> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    vt_cli::init_tracing("warn");
-    match run(Args::parse()).await {
+    let args = Args::parse();
+    // `watch` runs unattended under systemd: its attach/reattach log lines are the point.
+    vt_cli::init_tracing(if matches!(args.command, Cmd::Watch { .. }) {
+        "info"
+    } else {
+        "warn"
+    });
+    match run(args).await {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("error: {e:#}");

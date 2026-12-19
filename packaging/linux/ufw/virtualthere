@@ -1,0 +1,4 @@
+[VirtualThere]
+title=VirtualThere USB/IP server
+description=Share USB devices over the network (USB/IP)
+ports=3240/tcp

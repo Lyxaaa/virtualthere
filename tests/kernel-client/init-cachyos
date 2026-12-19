@@ -1,0 +1,131 @@
+#!/bin/sh
+# PID 1 inside the QEMU guest of the CachyOS kernel test. Kernel command line:
+#   vt_server=<ip> vt_acm=<busid of the cdc-acm device> vt_xbox=<busid of the xbox360 pad>
+#   vt_pad=<busid of the Xbox Wireless Adapter lookalike, 045e:02fe>
+#   vt_phases=ours,stock,watch
+# Every phase prints "VT-PHASE <name> <what>" lines the host script checks; vt-guest-test prints
+# "VT-GUEST-TEST PASS|FAIL <test>".
+export PATH=/bin:/sbin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /run /var /tmp && ln -sf /run /var/run && mount -t devpts devpts /dev/pts
+arg() { tr ' ' '\n' < /proc/cmdline | grep "^$1=" | head -1 | cut -d= -f2-; }
+SERVER=$(arg vt_server); ACM=$(arg vt_acm); XBOX=$(arg vt_xbox); PAD=$(arg vt_pad); PHASES=$(arg vt_phases)
+KVER=$(cat /proc/sys/kernel/osrelease)
+FAILED=0
+note() { echo "VT-PHASE $*"; }
+fail() { FAILED=1; echo "VT-PHASE FAIL $*"; }
+
+# network, and the class drivers the devices need (no udev here to load them by alias);
+# vhci-hcd is deliberately left out: `virtualthere attach` must load it itself.
+for m in failover net_failover virtio_net ff-memless joydev xpad cdc-acm; do modprobe "$m" 2>/dev/null; done
+ip link set lo up; ip link set eth0 up
+ip addr add 10.0.2.15/24 dev eth0; ip route add default via 10.0.2.2
+echo "=== GUEST: kernel $KVER (CachyOS package modules from /lib/modules/$KVER)"
+echo "=== GUEST: usbip $(usbip version 2>&1 | head -1), virtualthere $(virtualthere --version)"
+
+vhci_loaded() { [ -d /sys/devices/platform/vhci_hcd.0 ]; }
+# ttyACM0 / input node present?
+node_up() { [ -e /dev/ttyACM0 ]; }
+wait_up() { i=0; while [ $i -lt $(($1 * 5)) ]; do node_up && return 0; sleep 0.2; i=$((i + 1)); done; return 1; }
+wait_down() { i=0; while [ $i -lt $(($1 * 5)) ]; do node_up || return 0; sleep 0.2; i=$((i + 1)); done; return 1; }
+# The server frees a device when the previous client's connection is gone; retry briefly.
+retry() { n=0; while [ $n -lt 15 ]; do "$@" && return 0; n=$((n + 1)); sleep 1; done; return 1; }
+port_of() { sed -n 's/.*vhci port \([0-9]*\).*/\1/p' | head -1; }
+show_port() { echo "--- usbip port"; usbip port; }
+free_ports_eq() { grep -c ' 004 ' /sys/devices/platform/vhci_hcd.0/status; }
+
+# ---- attach with our client, check `usbip port` shows it, run the test, detach with our client
+phase_ours() {
+  test_name=$1; busid=$2
+  out=$(retry virtualthere attach -r "$SERVER" -b "$busid" 2>&1); rc=$?
+  echo "$out"
+  [ $rc -eq 0 ] || { fail "ours-$test_name attach (exit $rc)"; return; }
+  port=$(echo "$out" | port_of)
+  note "ours-$test_name attached on vhci port $port"
+  sleep 3
+  show_port
+  usbip port | grep -q "usbip://$SERVER:3240/$busid" && note "ours-$test_name usbip-port-record ok" || fail "ours-$test_name usbip port shows no record"
+  vt-guest-test "$test_name" || fail "ours-$test_name guest test"
+  virtualthere detach -p "$port" || fail "ours-$test_name detach"
+  note "ours-$test_name detached"
+  sleep 2
+}
+
+# ---- `virtualthere doctor` against the real kernel: vhci_hcd state and an adapter without a driver
+phase_doctor() {
+  out=$(retry virtualthere attach -r "$SERVER" -b "$PAD" 2>&1); rc=$?
+  echo "$out"
+  [ $rc -eq 0 ] || { fail "doctor: attach of the 045e:02fe lookalike (exit $rc)"; return; }
+  port=$(echo "$out" | port_of)
+  sleep 3
+  virtualthere doctor --role client > /tmp/doctor.txt 2>&1; rc=$?
+  cat /tmp/doctor.txt
+  grep -q 'CachyOS' /tmp/doctor.txt && note "doctor recognised CachyOS" || fail "doctor did not recognise CachyOS"
+  grep -q 'vhci_hcd is loaded (16 virtual USB ports)' /tmp/doctor.txt && note "doctor sees vhci_hcd loaded with 16 ports" || fail "doctor vhci_hcd line"
+  grep -q 'Xbox Wireless Adapter 045e:02fe at 1-1 has no driver bound' /tmp/doctor.txt && note "doctor flags the adapter without a driver" || fail "doctor adapter line"
+  grep -q "sudo pacman -S xone-dkms xone-dongle-firmware linux-cachyos.*-headers" /tmp/doctor.txt && note "doctor advises xone for $KVER" || fail "doctor xone advice"
+  [ $rc -ne 0 ] && note "doctor exit status is nonzero" || fail "doctor exit status"
+  virtualthere detach -p "$port" || fail "doctor: detach"
+  sleep 2
+}
+
+# ---- same with the stock usbip tool
+phase_stock() {
+  test_name=$1; busid=$2
+  retry usbip attach -r "$SERVER" -b "$busid" || { fail "stock-$test_name attach"; return; }
+  note "stock-$test_name attached"
+  sleep 3
+  show_port
+  port=$(usbip port | sed -n 's/^Port \([0-9]*\):.*/\1/p' | head -1)
+  vt-guest-test "$test_name" || fail "stock-$test_name guest test"
+  usbip detach -p "${port:-0}" || fail "stock-$test_name detach"
+  note "stock-$test_name detached"
+  sleep 2
+}
+
+# ---- `virtualthere watch`: attach, the host restarts the server, the device must come back
+phase_watch() {
+  virtualthere watch -r "$SERVER" -b "$ACM" > /tmp/watch.log 2>&1 &
+  WPID=$!
+  wait_up 90 || { fail "watch: ttyACM0 never appeared"; cat /tmp/watch.log; kill $WPID; return; }
+  note "watch attached"
+  vt-guest-test acm || fail "watch first guest test"
+  note "watch ready-for-restart"
+  wait_down 240 || { fail "watch: device did not drop after the server restart"; cat /tmp/watch.log; kill $WPID; return; }
+  note "watch dropped"
+  wait_up 240 || { fail "watch: device did not come back"; cat /tmp/watch.log; kill $WPID; return; }
+  note "watch reattached"
+  sleep 2
+  vt-guest-test acm || fail "watch guest test after reattach"
+  kill -TERM $WPID; wait $WPID; rc=$?
+  note "watch sigterm exit=$rc"
+  [ $rc -eq 0 ] || fail "watch exit status $rc"
+  sleep 2
+  node_up && fail "watch: device still present after SIGTERM" || note "watch device gone after SIGTERM"
+  echo "--- watch log"; cat /tmp/watch.log
+  [ "$(free_ports_eq)" -ge 8 ] && note "watch all vhci ports free" || fail "watch left a vhci port in use"
+}
+
+case ",$PHASES," in
+  *,ours,*)
+    # virtualthere must load vhci-hcd itself (modprobe) when it is not loaded yet.
+    vhci_loaded && fail "vhci_hcd already loaded before the first attach" || note "vhci_hcd not loaded yet"
+    phase_ours acm "$ACM"
+    vhci_loaded && note "vhci_hcd loaded by virtualthere (modprobe)" || fail "virtualthere did not load vhci_hcd"
+    phase_ours xbox360 "$XBOX"
+    phase_doctor
+    ;;
+esac
+case ",$PHASES," in
+  *,stock,*)
+    modprobe vhci-hcd 2>/dev/null
+    phase_stock acm "$ACM"
+    phase_stock xbox360 "$XBOX"
+    ;;
+esac
+case ",$PHASES," in *,watch,*) modprobe vhci-hcd 2>/dev/null; phase_watch ;; esac
+
+echo "=== GUEST: kernel log (usb)"; dmesg | grep -i -E "usb|vhci|xpad|acm" | grep -v -E 'usb usb|hub [0-9]+-0' | tail -40
+[ $FAILED -eq 0 ] && echo "VT-GUEST ALL PASS" || echo "VT-GUEST FAILED"
+echo "=== GUEST: done"
+poweroff -f

@@ -7,10 +7,21 @@
 # Exits 0 only if both guest tests pass AND the server log shows each import came from the IP of
 # the client container (so the traffic really crossed the Docker network).
 #
+# KERNEL=cachyos runs the CachyOS kernel variant instead (scripts/kernel-e2e-cachyos.sh).
+#
 # Needs only Docker (no KVM, no privileges). Takes a few minutes: the guest runs under TCG.
 # KEEP=1 leaves the server container and network behind.
 set -uo pipefail
 cd "$(dirname "$0")/.."
+
+# KERNEL=cachyos (environment or argument) runs the same kind of test with the real CachyOS
+# kernels instead of Debian's: see scripts/kernel-e2e-cachyos.sh.
+for arg in "$@"; do case $arg in KERNEL=*) KERNEL=${arg#KERNEL=} ;; esac; done
+case "${KERNEL:-debian}" in
+  debian) ;;
+  cachyos) exec "$(dirname "$0")/kernel-e2e-cachyos.sh" ;;
+  *) echo "unknown KERNEL=$KERNEL (debian or cachyos)"; exit 2 ;;
+esac
 
 SUFFIX=$$
 NET="vt-kernel-net-$SUFFIX"

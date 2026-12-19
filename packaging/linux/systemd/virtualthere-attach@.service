@@ -1,0 +1,45 @@
+[Unit]
+Description=VirtualThere USB/IP attach (%i)
+Documentation=file:///usr/share/doc/virtualthere/SETUP-cachyos.md
+# Configuration: /etc/virtualthere/attach/%i.conf with
+#   REMOTE=host[:port]    the USB/IP server (an Android box, another PC)
+#   BUSID=1-2             the device's busid on that server (virtualthere list -r HOST)
+ConditionPathExists=/etc/virtualthere/attach/%i.conf
+After=network-online.target systemd-modules-load.service
+Wants=network-online.target
+# `watch` retries by itself; if it exits it is a fatal setup problem, so retry slowly.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/virtualthere/attach/%i.conf
+ExecStartPre=-/usr/bin/modprobe vhci-hcd
+ExecStart=/usr/bin/virtualthere watch --remote ${REMOTE} --busid ${BUSID}
+Restart=always
+RestartSec=5
+# SIGTERM makes `watch` detach the device and exit 0.
+KillSignal=SIGTERM
+TimeoutStopSec=10
+# Records for `usbip port` live in /run/vhci_hcd (the stock tool's /var/run/vhci_hcd).
+RuntimeDirectory=vhci_hcd
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+
+# Writing /sys/devices/platform/vhci_hcd.0/attach needs root, so only the cheap hardening.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

@@ -25,6 +25,7 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 rand.workspace = true
+libc = "0.2"
 
 [dev-dependencies]
 futures.workspace = true

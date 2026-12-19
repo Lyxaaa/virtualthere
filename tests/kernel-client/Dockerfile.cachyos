@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1
+#
+# The real-kernel client test on CachyOS: boots the actual linux-cachyos and linux-cachyos-lts
+# kernels, with their own modules (vhci-hcd, usbip-core, cdc-acm, xpad, ...), in QEMU (TCG, no
+# KVM) so that CachyOS's stock `usbip attach` and VirtualThere's `attach`/`watch` can import
+# simulated devices from a VirtualThere server. The guest userspace is CachyOS's own (busybox,
+# usbip, glibc) plus the virtualthere binaries built here with pacman's Rust.
+#
+# Build from the repository root (scripts/kernel-e2e-cachyos.sh does):
+#   docker build -f tests/kernel-client/Dockerfile.cachyos -t vt-kernel-client-cachyos .
+# The image also carries virtualthere-server, so the same image serves as the server container.
+
+FROM cachyos/cachyos:latest AS build
+# pacman hooks fail without the privilege to isolate their network in an unprivileged container
+RUN sed -i '/^\[options\]/a DisableSandboxNetwork' /etc/pacman.conf \
+    && pacman -Syu --noconfirm --needed rust
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN --mount=type=cache,target=/root/.cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p vt-cli \
+    && mkdir -p /out \
+    && cp target/release/virtualthere target/release/virtualthere-server /out/
+COPY tests/kernel-client/guest-test/vt-guest-test.c /src/
+RUN gcc -static -O2 -Wall -Wextra -o /out/vt-guest-test /src/vt-guest-test.c
+
+FROM cachyos/cachyos:latest
+ARG KERNELS="linux-cachyos linux-cachyos-lts"
+RUN sed -i '/^\[options\]/a DisableSandboxNetwork' /etc/pacman.conf \
+    && pacman -Syu --noconfirm --needed qemu-system-x86 usbip busybox hwdata cpio zstd kmod \
+    && rm -rf /var/cache/pacman/pkg/*
+# Kernel packages: only vmlinuz and the module tree are needed from each. Modules stay
+# zstd-compressed here; build-initramfs-cachyos.sh decompresses the ones the guest uses.
+RUN set -e; for k in $KERNELS; do \
+      pacman -Sw --noconfirm "$k"; \
+      mkdir -p "/opt/kernels/$k"; \
+      bsdtar -xf /var/cache/pacman/pkg/$k-[0-9]*.pkg.tar.zst -C "/opt/kernels/$k" usr/lib/modules; \
+      rm -rf /var/cache/pacman/pkg/*; \
+    done
+COPY --from=build /out/ /usr/local/bin/
+COPY tests/kernel-client/build-initramfs-cachyos.sh tests/kernel-client/init-cachyos /opt/kc/
+RUN chmod +x /opt/kc/build-initramfs-cachyos.sh && for k in $KERNELS; do /opt/kc/build-initramfs-cachyos.sh "$k"; done
+COPY tests/kernel-client/run-vm-cachyos.sh /opt/kc/
+ENTRYPOINT ["/opt/kc/run-vm-cachyos.sh"]

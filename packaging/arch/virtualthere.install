@@ -1,0 +1,18 @@
+post_install() {
+  cat <<'MSG'
+VirtualThere installed.
+
+Client (attach a device from another machine, e.g. an Android box):
+  virtualthere list -r HOST
+  sudo cp /etc/virtualthere/attach/example.conf.example /etc/virtualthere/attach/box.conf
+  sudoedit /etc/virtualthere/attach/box.conf          # REMOTE= and BUSID=
+  sudo systemctl enable --now virtualthere-attach@box
+
+Server (export a device from this machine):
+  sudoedit /etc/virtualthere/server.conf               # --usb VID:PID
+  sudo systemctl enable --now virtualthere-server
+  sudo ufw allow from 192.168.1.0/24 to any app VirtualThere   # your LAN; firewalld: service virtualthere
+
+Check the setup any time with: virtualthere doctor
+MSG
+}
