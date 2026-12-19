@@ -269,12 +269,10 @@ impl Exporter {
                     });
                 }
                 Err(e) => {
-                    let msg = format!(
-                        "cannot open {} ({}): {e}\n{}",
-                        entry.path,
-                        entry.label(),
-                        udev_hint(entry.vendor_id, entry.product_id)
-                    );
+                    let mut msg = format!("cannot open {} ({}): {e}", entry.path, entry.label());
+                    if e.kind() == io::ErrorKind::PermissionDenied {
+                        msg += &format!("\n{}", udev_hint(entry.vendor_id, entry.product_id));
+                    }
                     if strict {
                         bail!(msg);
                     }

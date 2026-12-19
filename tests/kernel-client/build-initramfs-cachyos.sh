@@ -24,6 +24,8 @@ copy_bin /usr/bin/usbip
 copy_bin /usr/local/bin/virtualthere
 cp /usr/local/bin/vt-guest-test "$R/bin/"
 cp /usr/share/hwdata/usb.ids "$R/usr/share/hwdata/usb.ids"
+# the guest is "CachyOS" for `virtualthere doctor`
+cp /etc/os-release "$R/etc/os-release"
 
 # --- kernel modules: what the guest loads, plus dependencies, from this kernel package
 depmod -b "$SRC/usr" "$KVER"

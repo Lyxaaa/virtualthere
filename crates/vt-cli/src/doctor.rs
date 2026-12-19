@@ -203,6 +203,12 @@ impl Distro {
     }
 }
 
+/// The CachyOS anti-cheat kernel (`7.3.9-1-cachyos-eac`) refuses modules it did not sign itself,
+/// DKMS ones included.
+pub fn is_eac_kernel(kernel_release: &str) -> bool {
+    kernel_release.split('-').any(|p| p == "eac")
+}
+
 /// The kernel headers package for the running kernel on Arch-like systems, so that DKMS can
 /// build modules: `7.3.9-1-cachyos` -> `linux-cachyos-headers`, `6.18.68-1-cachyos-lts` ->
 /// `linux-cachyos-lts-headers`, `6.12.1-arch1-1` -> `linux-headers`, `6.12.1-1-lts` ->
@@ -419,6 +425,12 @@ fn check_xbox_adapter(env: &Env, distro: &Distro) -> Vec<Finding> {
             ),
         )
         .advise("The in-kernel xpad driver does NOT drive this adapter; it needs the xone driver.");
+        if is_eac_kernel(&env.kernel_release) && !xone_loaded {
+            f = f.advise(format!(
+                "This is the linux-cachyos-eac kernel ({}): it only loads modules signed by CachyOS, so a DKMS-built xone will not load. Boot another CachyOS kernel (e.g. linux-cachyos) to use the adapter.",
+                env.kernel_release
+            ));
+        }
         if xone_loaded {
             f = f.advise("xone is loaded but did not bind: check `dmesg | grep -i xone`, and that the firmware is installed (xone-dongle-firmware).");
             if !firmware_present(env) {
@@ -537,7 +549,7 @@ fn check_firewall(env: &Env) -> Vec<Finding> {
             out.push(
                 Finding::new(Level::Info, "ufw is active; its rules need root to read")
                     .advise(format!("sudo ufw status | grep -E '{DEFAULT_PORT}|virtualthere'"))
-                    .advise("To open the port: sudo ufw allow virtualthere   (profile from the package) or sudo ufw allow from 192.168.1.0/24 to any port 3240 proto tcp"),
+                    .advise("To open it for your LAN only: sudo ufw allow from 192.168.1.0/24 to any app VirtualThere   (profile from the package; the name is case-sensitive)"),
             );
         } else if rules.iter().any(|r| ufw_rules_open(r)) {
             out.push(Finding::new(
@@ -547,8 +559,8 @@ fn check_firewall(env: &Env) -> Vec<Finding> {
         } else {
             out.push(
                 Finding::new(Level::Warn, format!("ufw is active and does not allow TCP {DEFAULT_PORT}"))
-                    .advise("sudo ufw allow virtualthere   (profile installed by the package)")
-                    .advise("or, for the local network only: sudo ufw allow from 192.168.1.0/24 to any port 3240 proto tcp"),
+                    .advise("For your LAN only: sudo ufw allow from 192.168.1.0/24 to any app VirtualThere   (profile from the package; the name is case-sensitive)")
+                    .advise("CachyOS enables ufw with incoming connections denied by default, so the server role needs this rule."),
             );
         }
     }
@@ -711,6 +723,9 @@ mod tests {
         assert_eq!(headers_package("6.12.1-arch1-1"), "linux-headers");
         assert_eq!(headers_package("6.12.1-1-lts"), "linux-lts-headers");
         assert_eq!(headers_package("6.12.1-zen1-1-zen"), "linux-zen-headers");
+        assert!(is_eac_kernel("7.3.9-1-cachyos-eac"));
+        assert!(!is_eac_kernel("7.3.9-1-cachyos"));
+        assert!(!is_eac_kernel("7.3.9-1-cachyos-bore"));
         assert_eq!(headers_package("garbage"), "linux-headers");
     }
 
@@ -855,7 +870,7 @@ mod tests {
         );
         let f = check_firewall(&env);
         let w = f.iter().find(|f| f.level == Level::Warn).expect("warn");
-        assert!(w.advice.join(" ").contains("ufw allow virtualthere"));
+        assert!(w.advice.join(" ").contains("to any app VirtualThere"));
         // open
         put(
             &root,

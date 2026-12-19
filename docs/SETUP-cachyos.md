@@ -51,6 +51,9 @@ Use the headers of the kernel you boot: `linux-cachyos-lts-headers` for `linux-c
 DKMS builds the module during the install. With Secure Boot the module must be signed or it will
 not load. Reboot, or `sudo modprobe xone-dongle`.
 
+**Not on the `linux-cachyos-eac` kernel**: it only loads modules signed by CachyOS, so the
+DKMS-built `xone` cannot load there. Boot another CachyOS kernel to use the adapter.
+
 ### 2. Find the device on the box
 
 Start the VirtualThere app on the box, plug the adapter in and press **Share**. Then, on the PC:
@@ -85,6 +88,10 @@ The unit runs `virtualthere watch`. It attaches the device and then watches the 
 box restarts the app, the network drops or the adapter is replugged on the box, it reattaches by
 itself, waiting 1 s, 2 s, 4 s ... up to 30 s between tries, forever. `systemctl stop` (SIGTERM)
 detaches the device cleanly. The unit also loads `vhci-hcd` if it is not loaded yet.
+
+Use the unit (or `watch`) rather than a one-off `attach`: when `xone` cold-starts the adapter it
+loads firmware into it, and the adapter briefly disconnects and reconnects on the box. A one-off
+attachment ends there; `watch` reattaches within a few seconds.
 
 One unit per device: use another name and file (`virtualthere-attach@headset`) for a second one.
 
@@ -127,16 +134,18 @@ It is given back when the client lets go.
 
 ### Firewall
 
-The server listens on TCP 3240. If `ufw` or `firewalld` is active, open it:
+The server listens on TCP 3240. A fresh CachyOS install enables `ufw` and denies incoming
+connections, so open the port, for your LAN only (USB/IP has no authentication or encryption):
 
 ```sh
-sudo ufw allow VirtualThere                                   # profile from the package
-sudo ufw allow from 192.168.1.0/24 to any port 3240 proto tcp # or only the LAN
-sudo firewall-cmd --permanent --add-service=virtualthere && sudo firewall-cmd --reload
+sudo ufw allow from 192.168.1.0/24 to any app VirtualThere    # profile from the package; case-sensitive name
+# firewalld instead (check the zone with: firewall-cmd --get-active-zones):
+sudo firewall-cmd --permanent --zone=public --add-rich-rule='rule family="ipv4" source address="192.168.1.0/24" service name="virtualthere" accept'
+sudo firewall-cmd --reload
 ```
 
 `virtualthere doctor --role server` shows whether a firewall is active and whether the port is open
-(for ufw it needs root to read the rules and says so).
+(for ufw it needs root to read the rules and says so). The client role needs no firewall change.
 
 ## Troubleshooting
 

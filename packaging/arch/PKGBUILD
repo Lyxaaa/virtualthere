@@ -12,7 +12,7 @@ pkgdesc='USB/IP server and client: share USB devices, e.g. an Xbox Wireless Adap
 arch=('x86_64' 'aarch64')
 url='https://github.com/Lyxaaa/virtualthere'
 license=('MIT OR Apache-2.0')
-depends=('glibc' 'gcc-libs')
+depends=('glibc' 'libgcc')
 makedepends=('cargo')
 optdepends=(
   'usbip: stock USB/IP tools (usbip list/port), not required'
@@ -85,6 +85,6 @@ package() {
   # one NAME.conf per device for virtualthere-attach@NAME.service; the example is not used as is
   install -Dm644 $l/config/attach.conf.example "$pkgdir/etc/virtualthere/attach/example.conf.example"
 
-  install -Dm644 -t "$pkgdir/usr/share/doc/$pkgname" README.md docs/SETUP-cachyos.md
+  install -Dm644 -t "$pkgdir/usr/share/doc/virtualthere" README.md docs/SETUP-cachyos.md
   install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE-MIT LICENSE-APACHE
 }

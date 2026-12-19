@@ -1,6 +1,7 @@
 #!/bin/sh
 # PID 1 inside the QEMU guest of the CachyOS kernel test. Kernel command line:
 #   vt_server=<ip> vt_acm=<busid of the cdc-acm device> vt_xbox=<busid of the xbox360 pad>
+#   vt_pad=<busid of the Xbox Wireless Adapter lookalike, 045e:02fe>
 #   vt_phases=ours,stock,watch
 # Every phase prints "VT-PHASE <name> <what>" lines the host script checks; vt-guest-test prints
 # "VT-GUEST-TEST PASS|FAIL <test>".
@@ -8,7 +9,7 @@ export PATH=/bin:/sbin
 mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
 mkdir -p /dev/pts /run /var /tmp && ln -sf /run /var/run && mount -t devpts devpts /dev/pts
 arg() { tr ' ' '\n' < /proc/cmdline | grep "^$1=" | head -1 | cut -d= -f2-; }
-SERVER=$(arg vt_server); ACM=$(arg vt_acm); XBOX=$(arg vt_xbox); PHASES=$(arg vt_phases)
+SERVER=$(arg vt_server); ACM=$(arg vt_acm); XBOX=$(arg vt_xbox); PAD=$(arg vt_pad); PHASES=$(arg vt_phases)
 KVER=$(cat /proc/sys/kernel/osrelease)
 FAILED=0
 note() { echo "VT-PHASE $*"; }
@@ -47,6 +48,24 @@ phase_ours() {
   vt-guest-test "$test_name" || fail "ours-$test_name guest test"
   virtualthere detach -p "$port" || fail "ours-$test_name detach"
   note "ours-$test_name detached"
+  sleep 2
+}
+
+# ---- `virtualthere doctor` against the real kernel: vhci_hcd state and an adapter without a driver
+phase_doctor() {
+  out=$(retry virtualthere attach -r "$SERVER" -b "$PAD" 2>&1); rc=$?
+  echo "$out"
+  [ $rc -eq 0 ] || { fail "doctor: attach of the 045e:02fe lookalike (exit $rc)"; return; }
+  port=$(echo "$out" | port_of)
+  sleep 3
+  virtualthere doctor --role client > /tmp/doctor.txt 2>&1; rc=$?
+  cat /tmp/doctor.txt
+  grep -q 'CachyOS' /tmp/doctor.txt && note "doctor recognised CachyOS" || fail "doctor did not recognise CachyOS"
+  grep -q 'vhci_hcd is loaded (16 virtual USB ports)' /tmp/doctor.txt && note "doctor sees vhci_hcd loaded with 16 ports" || fail "doctor vhci_hcd line"
+  grep -q 'Xbox Wireless Adapter 045e:02fe at 1-1 has no driver bound' /tmp/doctor.txt && note "doctor flags the adapter without a driver" || fail "doctor adapter line"
+  grep -q "sudo pacman -S xone-dkms xone-dongle-firmware linux-cachyos.*-headers" /tmp/doctor.txt && note "doctor advises xone for $KVER" || fail "doctor xone advice"
+  [ $rc -ne 0 ] && note "doctor exit status is nonzero" || fail "doctor exit status"
+  virtualthere detach -p "$port" || fail "doctor: detach"
   sleep 2
 }
 
@@ -94,6 +113,7 @@ case ",$PHASES," in
     phase_ours acm "$ACM"
     vhci_loaded && note "vhci_hcd loaded by virtualthere (modprobe)" || fail "virtualthere did not load vhci_hcd"
     phase_ours xbox360 "$XBOX"
+    phase_doctor
     ;;
 esac
 case ",$PHASES," in

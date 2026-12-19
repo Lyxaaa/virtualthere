@@ -46,9 +46,9 @@ docker build -q -t "$IMG" -f tests/kernel-client/Dockerfile.cachyos . >/dev/null
 echo "built $IMG"
 docker run --rm --entrypoint sh "$IMG" -c 'for k in '"$KERNELS"'; do echo "$k: $(ls /opt/kernels/$k/usr/lib/modules)"; done; usbip version; virtualthere --version; virtualthere-server --version'
 
-banner "start server (CachyOS build of virtualthere-server): --sim cdc-acm --sim xbox360 on $NET"
+banner "start server (CachyOS build of virtualthere-server): --sim cdc-acm --sim xbox360 --sim gamepad on $NET"
 docker network create "$NET" >/dev/null || { echo "cannot create network"; exit 1; }
-docker run -d --name "$SRV" --network "$NET" --entrypoint virtualthere-server "$IMG" --sim cdc-acm --sim xbox360 >/dev/null \
+docker run -d --name "$SRV" --network "$NET" --entrypoint virtualthere-server "$IMG" --sim cdc-acm --sim xbox360 --sim gamepad >/dev/null \
   || { echo "cannot start server"; exit 1; }
 wait_listening() { for _ in $(seq 1 100); do docker logs "$SRV" 2>&1 | grep -c 'listening on' | grep -qx "$1" && return 0; sleep 0.2; done; return 1; }
 wait_listening 1 || { echo "server did not start"; docker logs "$SRV"; exit 1; }
@@ -59,7 +59,7 @@ echo "server container: $SERVER_IP (name $SRV)"
 # "VT-PHASE watch ready-for-restart"), leaves the console output in $TMP/<kernel>.log.
 run_guest() {
   local k=$1 cname="vt-kc-$1-$SUFFIX" ip restarted=0 waited=0
-  docker run -d --name "$cname" --network "$NET" "$IMG" "$k" "$SRV" 1-1 1-2 >/dev/null || return 1
+  docker run -d --name "$cname" --network "$NET" "$IMG" "$k" "$SRV" 1-1 1-2 1-3 >/dev/null || return 1
   ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$cname")
   printf 'client container for %s: %s (kernel guest NATs through it)\n' "$k" "$ip"
   printf '%s' "$ip" >"$TMP/$k.ip"
@@ -86,7 +86,7 @@ for K in $KERNELS; do
   sed -n '/=== GUEST: kernel /,$p' "$LOG" | grep -v -E '^(host container|server .* resolves)' | grep -v -E 'vhci_hcd|usb usb|hub [0-9]+-0'
   printf 'guest run took %ds\n' $(( $(date +%s) - START ))
 
-  grep -qE "=== GUEST: kernel [0-9.]+-[0-9]+-${K#linux-}" "$LOG" && ok "$K: booted the real CachyOS kernel ($(sed -n 's/^=== GUEST: kernel \([^ ]*\).*/\1/p' "$LOG" | head -1))" || bad "$K: booted the real CachyOS kernel"
+  grep -qE "=== GUEST: kernel [0-9.]+-[0-9]+-${K#linux-}" "$LOG" && ok "$K: booted the real CachyOS kernel ($(sed -n 's/.*=== GUEST: kernel \([0-9][^ ]*\).*/\1/p' "$LOG" | head -1))" || bad "$K: booted the real CachyOS kernel"
   grep -q 'VT-PHASE vhci_hcd not loaded yet' "$LOG" && grep -q 'VT-PHASE vhci_hcd loaded by virtualthere (modprobe)' "$LOG" \
     && ok "$K: virtualthere attach loaded vhci-hcd with modprobe" || bad "$K: virtualthere attach loaded vhci-hcd with modprobe"
   for t in acm xbox360; do
@@ -97,6 +97,9 @@ for K in $KERNELS; do
   done
   n=$(grep -c '^VT-GUEST-TEST PASS acm' "$LOG"); [ "$n" -eq 4 ] && ok "$K: cdc_acm 64 KiB loopback passed 4x (ours, stock, watch, watch after reattach)" || bad "$K: cdc_acm loopback passed 4x (got $n)"
   n=$(grep -c '^VT-GUEST-TEST PASS xbox360' "$LOG"); [ "$n" -eq 2 ] && ok "$K: xpad button/stick/rumble test passed 2x (ours, stock)" || bad "$K: xpad test passed 2x (got $n)"
+  for p in 'doctor recognised CachyOS' 'doctor sees vhci_hcd loaded with 16 ports' 'doctor flags the adapter without a driver' 'doctor advises xone for' 'doctor exit status is nonzero'; do
+    grep -q "VT-PHASE $p" "$LOG" && ok "$K: $p" || bad "$K: $p"
+  done
   grep -q 'ttyACM0: USB ACM device' "$LOG" && ok "$K: kernel cdc_acm bound" || bad "$K: kernel cdc_acm bound"
   grep -q 'Microsoft X-Box 360 pad' "$LOG" && ok "$K: kernel xpad bound" || bad "$K: kernel xpad bound"
   for p in 'watch attached' 'watch dropped' 'watch reattached' 'watch sigterm exit=0' 'watch device gone after SIGTERM' 'watch all vhci ports free'; do
