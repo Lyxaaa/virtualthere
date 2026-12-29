@@ -647,6 +647,64 @@ async fn re_enumeration_on_the_session_reset_ends_the_export() {
     assert!(dev.is_gone());
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn running_adapter_firmware_is_stopped_around_every_session() {
+    let (fake, dev) = xbox();
+    fake.state.lock().unwrap().chip_running = true;
+    dev.open().await.unwrap();
+    {
+        let mut s = fake.state.lock().unwrap();
+        assert_eq!(s.chip_log, ["stop_mac", "reset_mcu"]);
+        assert!(!s.chip_running);
+        // Both bulk IN endpoints were read out in between, and nothing is left behind.
+        let read: Vec<u8> = s.submitted.iter().map(|u| u.endpoint).collect();
+        assert_eq!(read, [0x84, 0x85]);
+        assert!(s.pending.is_empty());
+        s.chip_log.clear();
+        s.chip_running = true; // the client's driver starts its own firmware
+    }
+    dev.close().await;
+    assert_eq!(
+        fake.state.lock().unwrap().chip_log,
+        ["stop_mac", "reset_mcu"],
+        "stopped when the session ends"
+    );
+    fake.state.lock().unwrap().chip_log.clear();
+    dev.open().await.unwrap();
+    assert!(
+        fake.state.lock().unwrap().chip_log.is_empty(),
+        "an idle adapter is left alone"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_adapter_that_does_not_stop_is_never_handed_out() {
+    let (fake, dev) = xbox();
+    {
+        let mut s = fake.state.lock().unwrap();
+        s.chip_running = true;
+        s.chip_stuck = true;
+    }
+    fake.clear_calls();
+    assert_eq!(dev.open().await, Err(-libc::ETIMEDOUT));
+    assert!(fake.calls().contains(&"release_interface(0)".to_string()));
+    // It works again once the adapter has recovered.
+    fake.state.lock().unwrap().chip_stuck = false;
+    dev.open().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn other_devices_never_get_the_adapter_requests() {
+    let mut other = testdata::xbox_02fe();
+    other[8] = 0x34; // idVendor
+    let (fake, dev) = device_with(other);
+    fake.state.lock().unwrap().chip_running = true;
+    dev.open().await.unwrap();
+    dev.close().await;
+    let s = fake.state.lock().unwrap();
+    assert!(s.chip_log.is_empty() && s.chip_running);
+}
+
 #[test]
 fn claim_one_surfaces_enodev_immediately() {
     let fake = FakeIo::new(testdata::xbox_02fe());

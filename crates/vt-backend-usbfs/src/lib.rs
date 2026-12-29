@@ -25,6 +25,7 @@ mod device;
 mod diagnose;
 pub mod io;
 mod linux;
+mod mt76;
 pub mod sys;
 
 #[cfg(test)]
