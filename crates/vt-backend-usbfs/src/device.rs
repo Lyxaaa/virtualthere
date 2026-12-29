@@ -413,9 +413,24 @@ impl Drop for DiscardGuard {
 }
 
 /// Interfaces claimed by this export, guarded by the lifecycle lock.
-#[derive(Default)]
 struct Claims {
     claimed: Vec<u8>,
+    /// The device may still carry state from an earlier user (a previous session, or whoever had
+    /// it before this process) and must be reset before the next client sees it.
+    needs_reset: bool,
+    /// A client session is using the device (`open` succeeded, `close` not called yet).
+    in_session: bool,
+}
+
+impl Default for Claims {
+    fn default() -> Self {
+        Self {
+            claimed: Vec::new(),
+            // Nothing is known about a device we were just handed.
+            needs_reset: true,
+            in_session: false,
+        }
+    }
 }
 
 struct Meta {
@@ -665,6 +680,38 @@ impl UsbfsDevice {
         }
     }
 
+    /// Reset the device if an earlier user may have left state behind.
+    ///
+    /// Linux `usbip-host` does this after every session (`stub_device_reset` in `stub_dev.c`), and
+    /// usbip-win2 relies on it: it never asks for a reset when it enumerates the device. Without
+    /// it, a driver starts on a device that is still running for a client that is long gone. The
+    /// Xbox Wireless Adapter driver (`mt7612US.sys`) is known to blue-screen Windows when it fails to
+    /// initialise its device.
+    ///
+    /// Only `ENODEV` is an error: some kernels refuse the reset to apps, and sharing the device
+    /// without it is still better than not sharing it at all. The reset stays due in that case.
+    async fn reset_if_needed(&self, claims: &mut Claims) -> Result<(), Errno> {
+        if !claims.needs_reset {
+            return Ok(());
+        }
+        let r = self.blocking(|io| io.reset()).await.and_then(|r| r);
+        match self.shared.note(r) {
+            Ok(()) => {
+                claims.needs_reset = false;
+                Ok(())
+            }
+            Err(libc::ENODEV) => Err(libc::ENODEV),
+            Err(e) => {
+                warn!(
+                    "{}: reset between sessions failed (errno {e}); the next client may find the \
+                     device in a stale state",
+                    self.meta.busid
+                );
+                Ok(())
+            }
+        }
+    }
+
     /// Run one state-changing ioctl and turn its errno into a status.
     async fn simple(
         &self,
@@ -760,10 +807,17 @@ impl UsbDevice for UsbfsDevice {
             if self.shared.is_gone() {
                 return Err(status::NO_DEVICE);
             }
+            self.reset_if_needed(&mut claims)
+                .await
+                .map_err(errno_status)?;
             let ifaces = self.active_interfaces();
             self.claim_all(&mut claims, ifaces)
                 .await
-                .map_err(errno_status)
+                .map_err(errno_status)?;
+            // From here on the client can change the device.
+            claims.needs_reset = true;
+            claims.in_session = true;
+            Ok(())
         })
     }
 
@@ -776,6 +830,13 @@ impl UsbDevice for UsbfsDevice {
                     "{}: URBs still pending after close, they are freed when the device is dropped",
                     self.meta.busid
                 );
+            }
+            // While the interfaces are still ours, so no kernel driver grabs them in between.
+            if std::mem::take(&mut claims.in_session)
+                && !self.shared.is_gone()
+                && self.reset_if_needed(&mut claims).await.is_err()
+            {
+                debug!("{}: device re-enumerated on reset", self.meta.busid);
             }
             let rebind = self.meta.rebind_on_close;
             self.release_all(&mut claims, rebind).await;

@@ -431,7 +431,7 @@ async fn open_claims_every_interface_with_disconnect_claim() {
     dev.open().await.unwrap();
     assert_eq!(
         fake.calls(),
-        vec!["disconnect_claim(0)", "disconnect_claim(1)"]
+        vec!["reset", "disconnect_claim(0)", "disconnect_claim(1)"]
     );
 }
 
@@ -444,6 +444,7 @@ async fn claim_falls_back_to_ioctl_disconnect_then_plain_claim() {
     assert_eq!(
         fake.calls(),
         vec![
+            "reset",
             "disconnect_claim(0)",
             "kernel_disconnect(0)",
             "claim_interface(0)"
@@ -498,8 +499,8 @@ async fn close_discards_and_reaps_pending_urbs_then_releases_interfaces() {
     let calls = fake.calls();
     assert_eq!(
         calls,
-        vec!["release_interface(0)", "kernel_connect(0)"],
-        "release, then hand it back to the kernel"
+        vec!["reset", "release_interface(0)", "kernel_connect(0)"],
+        "reset for the next client, release, then hand it back to the kernel"
     );
     assert_eq!(a.await.status, status::UNLINKED);
     assert_eq!(b.await.status, status::UNLINKED);
@@ -587,6 +588,62 @@ async fn reset_reclaims_interfaces_and_never_reports_success_on_failure() {
     let a = dev.submit(bulk_in(4, 8));
     assert_eq!(dev.reset().await, status::NO_DEVICE);
     assert_eq!(a.await.status, status::NO_DEVICE);
+    assert!(dev.is_gone());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn every_session_starts_on_a_freshly_reset_device() {
+    let (fake, dev) = xbox();
+    let resets = || fake.calls().iter().filter(|c| *c == "reset").count();
+    // Unknown state after the export was created: reset before the first client.
+    dev.open().await.unwrap();
+    assert_eq!(resets(), 1);
+    // The session ends (cleanly or not): reset at once, so the next import does not wait for it.
+    dev.close().await;
+    assert_eq!(resets(), 2);
+    dev.open().await.unwrap();
+    assert_eq!(resets(), 2, "already fresh, not reset twice");
+    dev.close().await;
+    assert_eq!(resets(), 3);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn close_without_a_session_does_not_reset() {
+    let (fake, dev) = xbox();
+    fake.clear_calls();
+    dev.close().await; // unshared before any client attached
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    dev.open().await.unwrap();
+    dev.close().await;
+    fake.clear_calls();
+    dev.close().await; // the engine closes again when the export is removed
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_reset_does_not_block_sharing_and_is_retried() {
+    let (fake, dev) = xbox();
+    fake.fail("reset", libc::EPERM);
+    dev.open().await.unwrap();
+    dev.close().await;
+    fake.state.lock().unwrap().fail.remove("reset");
+    fake.clear_calls();
+    dev.open().await.unwrap();
+    assert_eq!(fake.calls(), vec!["reset", "disconnect_claim(0)"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn re_enumeration_on_the_session_reset_ends_the_export() {
+    let (fake, dev) = xbox();
+    dev.open().await.unwrap();
+    fake.fail("reset", libc::ENODEV);
+    dev.close().await;
+    assert!(dev.is_gone());
+    assert_eq!(dev.open().await, Err(status::NO_DEVICE));
+
+    let (fake, dev) = xbox();
+    fake.fail("reset", libc::ENODEV);
+    assert_eq!(dev.open().await, Err(status::NO_DEVICE));
     assert!(dev.is_gone());
 }
 

@@ -878,6 +878,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "futures",
+ "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
