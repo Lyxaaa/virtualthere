@@ -32,6 +32,10 @@ pub struct FakeState {
     pub gone: bool,
     /// `"name"` or `"name:iface"` -> errno returned by that operation.
     pub fail: HashMap<String, Errno>,
+    /// Firmware of the Xbox adapter's chip runs / ignores the MCU reset / requests it got.
+    pub chip_running: bool,
+    pub chip_stuck: bool,
+    pub chip_log: Vec<&'static str>,
 }
 
 pub struct FakeIo {
@@ -54,6 +58,9 @@ impl FakeIo {
                 discards: Vec::new(),
                 gone: false,
                 fail: HashMap::new(),
+                chip_running: false,
+                chip_stuck: false,
+                chip_log: Vec::new(),
             }),
             notify: Notify::new(),
         })
@@ -143,6 +150,31 @@ impl FakeIo {
         self.notify.notify_one();
     }
 
+    /// Vendor requests of the MT76 chip. Not in `calls`: those are about usbfs.
+    fn chip_request(&self, setup: [u8; 8], data: &mut [u8]) -> Result<usize, Errno> {
+        let mut s = self.state.lock().unwrap();
+        if s.gone {
+            return Err(libc::ENODEV);
+        }
+        match setup {
+            [0xc0, 0x47, 0, 0, 0x30, 0x02, 4, 0] => {
+                data.copy_from_slice(&(0x8000_0000 | u32::from(s.chip_running)).to_le_bytes());
+                Ok(4)
+            }
+            [0x40, 0x06, 0, 0, 0x04, 0x10, 4, 0] => {
+                assert_eq!(data, [0; 4], "receiver and transmitter off");
+                s.chip_log.push("stop_mac");
+                Ok(4)
+            }
+            [0x40, 0x01, 1, 0, 0, 0, 0, 0] => {
+                s.chip_log.push("reset_mcu");
+                s.chip_running = s.chip_stuck;
+                Ok(0)
+            }
+            _ => Err(libc::EPIPE),
+        }
+    }
+
     fn check(&self, name: &str, iface: Option<u8>) -> Result<(), Errno> {
         let mut s = self.state.lock().unwrap();
         s.calls.push(match iface {
@@ -181,6 +213,9 @@ impl UsbIo for FakeIo {
     }
 
     fn control(&self, setup: [u8; 8], data: &mut [u8], _timeout_ms: u32) -> Result<usize, Errno> {
+        if setup[0] & 0x60 == 0x40 {
+            return self.chip_request(setup, data);
+        }
         self.check("control", None)?;
         let s = self.state.lock().unwrap();
         match (setup[0], setup[1]) {

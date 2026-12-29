@@ -28,13 +28,14 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use tokio::sync::{Notify, oneshot};
 use tokio::task::JoinHandle;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use vt_usb::{
     DeviceInfo, Direction, Speed, TransferType, UrbRequest, UrbResult, UsbDevice, status,
 };
 
 use crate::desc::{self, Descriptors};
 use crate::io::{Errno, UrbPtr, UsbIo};
+use crate::mt76;
 use crate::sys::{
     URB_SHORT_NOT_OK, URB_TYPE_BULK, URB_TYPE_CONTROL, URB_TYPE_INTERRUPT, URB_ZERO_PACKET,
     UsbdevfsUrb,
@@ -413,9 +414,24 @@ impl Drop for DiscardGuard {
 }
 
 /// Interfaces claimed by this export, guarded by the lifecycle lock.
-#[derive(Default)]
 struct Claims {
     claimed: Vec<u8>,
+    /// The device may still carry state from an earlier user (a previous session, or whoever had
+    /// it before this process) and must be reset before the next client sees it.
+    needs_reset: bool,
+    /// A client session is using the device (`open` succeeded, `close` not called yet).
+    in_session: bool,
+}
+
+impl Default for Claims {
+    fn default() -> Self {
+        Self {
+            claimed: Vec::new(),
+            // Nothing is known about a device we were just handed.
+            needs_reset: true,
+            in_session: false,
+        }
+    }
 }
 
 struct Meta {
@@ -665,6 +681,96 @@ impl UsbfsDevice {
         }
     }
 
+    /// Reset the device if an earlier user may have left state behind.
+    ///
+    /// Linux `usbip-host` does this after every session (`stub_device_reset` in `stub_dev.c`), and
+    /// usbip-win2 relies on it: it never asks for a reset when it enumerates the device. It resets
+    /// the USB side only; see [`Self::stop_firmware`] for a chip that keeps running through it.
+    ///
+    /// Only `ENODEV` is an error: some kernels refuse the reset to apps, and sharing the device
+    /// without it is still better than not sharing it at all. The reset stays due in that case.
+    async fn reset_if_needed(&self, claims: &mut Claims) -> Result<(), Errno> {
+        if !claims.needs_reset {
+            return Ok(());
+        }
+        let r = self.blocking(|io| io.reset()).await.and_then(|r| r);
+        match self.shared.note(r) {
+            Ok(()) => {
+                claims.needs_reset = false;
+                Ok(())
+            }
+            Err(libc::ENODEV) => Err(libc::ENODEV),
+            Err(e) => {
+                warn!(
+                    "{}: reset between sessions failed (errno {e}); the next client may find the \
+                     device in a stale state",
+                    self.meta.busid
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// Stop firmware an earlier user left running in an Xbox Wireless Adapter (see [`mt76`]).
+    /// Does nothing for any other device. The interfaces must be claimed.
+    async fn stop_firmware(&self) -> Result<(), Errno> {
+        let d = &self.meta.descriptors.device;
+        if !mt76::is_xbox_adapter(d.vendor_id, d.product_id) {
+            return Ok(());
+        }
+        if !self.chip(mt76::firmware_running).await? {
+            return Ok(());
+        }
+        self.chip(mt76::stop_mac).await?;
+        tokio::time::sleep(mt76::MAC_STOP_DELAY).await;
+        for endpoint in mt76::IN_ENDPOINTS {
+            self.drain(endpoint).await;
+        }
+        self.chip(mt76::reset_mcu).await?;
+        for _ in 0..mt76::POLL_RETRIES {
+            tokio::time::sleep(mt76::POLL_DELAY).await;
+            if !self.chip(mt76::firmware_running).await? {
+                info!("{}: stopped the adapter's old firmware", self.meta.busid);
+                return Ok(());
+            }
+        }
+        Err(libc::ETIMEDOUT)
+    }
+
+    async fn chip<R: Send + 'static>(
+        &self,
+        f: fn(&dyn UsbIo) -> Result<R, Errno>,
+    ) -> Result<R, Errno> {
+        let r = self.blocking(f).await.and_then(|r| r);
+        self.shared.note(r)
+    }
+
+    /// Read and drop what a bulk IN endpoint still holds.
+    async fn drain(&self, endpoint: u8) {
+        let end = tokio::time::Instant::now() + mt76::DRAIN_LIMIT;
+        while tokio::time::Instant::now() < end {
+            let read = self.submit(UrbRequest {
+                seqnum: 0,
+                endpoint,
+                direction: Direction::In,
+                transfer_type: TransferType::Bulk,
+                transfer_flags: 0,
+                length: mt76::DRAIN_LEN,
+                setup: [0; 8],
+                data: Vec::new(),
+                interval: 0,
+                start_frame: 0,
+                iso_packets: Vec::new(),
+            });
+            // Dropping the unfinished read discards its URB.
+            match tokio::time::timeout(mt76::DRAIN_QUIET, read).await {
+                Ok(r) if r.status == status::OK => {}
+                _ => break,
+            }
+        }
+        self.shared.wait_idle(DRAIN_TIMEOUT).await;
+    }
+
     /// Run one state-changing ioctl and turn its errno into a status.
     async fn simple(
         &self,
@@ -760,10 +866,28 @@ impl UsbDevice for UsbfsDevice {
             if self.shared.is_gone() {
                 return Err(status::NO_DEVICE);
             }
+            self.reset_if_needed(&mut claims)
+                .await
+                .map_err(errno_status)?;
             let ifaces = self.active_interfaces();
             self.claim_all(&mut claims, ifaces)
                 .await
-                .map_err(errno_status)
+                .map_err(errno_status)?;
+            // Never hand out an adapter that still runs: a refused import is harmless, the driver
+            // that meets such an adapter takes the whole PC down.
+            if let Err(e) = self.stop_firmware().await {
+                warn!(
+                    "{}: import refused, the adapter's old firmware does not stop (errno {e}); \
+                     unplug the adapter and plug it in again",
+                    self.meta.busid
+                );
+                self.release_all(&mut claims, false).await;
+                return Err(errno_status(e));
+            }
+            // From here on the client can change the device.
+            claims.needs_reset = true;
+            claims.in_session = true;
+            Ok(())
         })
     }
 
@@ -776,6 +900,19 @@ impl UsbDevice for UsbfsDevice {
                     "{}: URBs still pending after close, they are freed when the device is dropped",
                     self.meta.busid
                 );
+            }
+            // While the interfaces are still ours, so no kernel driver grabs them in between.
+            if std::mem::take(&mut claims.in_session) && !self.shared.is_gone() {
+                // Now rather than at the next import: the radio would keep serving controllers.
+                if let Err(e) = self.stop_firmware().await {
+                    warn!(
+                        "{}: cannot stop the adapter's firmware (errno {e})",
+                        self.meta.busid
+                    );
+                }
+                if !self.shared.is_gone() && self.reset_if_needed(&mut claims).await.is_err() {
+                    debug!("{}: device re-enumerated on reset", self.meta.busid);
+                }
             }
             let rebind = self.meta.rebind_on_close;
             self.release_all(&mut claims, rebind).await;

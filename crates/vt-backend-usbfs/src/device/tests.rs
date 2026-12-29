@@ -431,7 +431,7 @@ async fn open_claims_every_interface_with_disconnect_claim() {
     dev.open().await.unwrap();
     assert_eq!(
         fake.calls(),
-        vec!["disconnect_claim(0)", "disconnect_claim(1)"]
+        vec!["reset", "disconnect_claim(0)", "disconnect_claim(1)"]
     );
 }
 
@@ -444,6 +444,7 @@ async fn claim_falls_back_to_ioctl_disconnect_then_plain_claim() {
     assert_eq!(
         fake.calls(),
         vec![
+            "reset",
             "disconnect_claim(0)",
             "kernel_disconnect(0)",
             "claim_interface(0)"
@@ -498,8 +499,8 @@ async fn close_discards_and_reaps_pending_urbs_then_releases_interfaces() {
     let calls = fake.calls();
     assert_eq!(
         calls,
-        vec!["release_interface(0)", "kernel_connect(0)"],
-        "release, then hand it back to the kernel"
+        vec!["reset", "release_interface(0)", "kernel_connect(0)"],
+        "reset for the next client, release, then hand it back to the kernel"
     );
     assert_eq!(a.await.status, status::UNLINKED);
     assert_eq!(b.await.status, status::UNLINKED);
@@ -588,6 +589,120 @@ async fn reset_reclaims_interfaces_and_never_reports_success_on_failure() {
     assert_eq!(dev.reset().await, status::NO_DEVICE);
     assert_eq!(a.await.status, status::NO_DEVICE);
     assert!(dev.is_gone());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn every_session_starts_on_a_freshly_reset_device() {
+    let (fake, dev) = xbox();
+    let resets = || fake.calls().iter().filter(|c| *c == "reset").count();
+    // Unknown state after the export was created: reset before the first client.
+    dev.open().await.unwrap();
+    assert_eq!(resets(), 1);
+    // The session ends (cleanly or not): reset at once, so the next import does not wait for it.
+    dev.close().await;
+    assert_eq!(resets(), 2);
+    dev.open().await.unwrap();
+    assert_eq!(resets(), 2, "already fresh, not reset twice");
+    dev.close().await;
+    assert_eq!(resets(), 3);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn close_without_a_session_does_not_reset() {
+    let (fake, dev) = xbox();
+    fake.clear_calls();
+    dev.close().await; // unshared before any client attached
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    dev.open().await.unwrap();
+    dev.close().await;
+    fake.clear_calls();
+    dev.close().await; // the engine closes again when the export is removed
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_refused_reset_does_not_block_sharing_and_is_retried() {
+    let (fake, dev) = xbox();
+    fake.fail("reset", libc::EPERM);
+    dev.open().await.unwrap();
+    dev.close().await;
+    fake.state.lock().unwrap().fail.remove("reset");
+    fake.clear_calls();
+    dev.open().await.unwrap();
+    assert_eq!(fake.calls(), vec!["reset", "disconnect_claim(0)"]);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn re_enumeration_on_the_session_reset_ends_the_export() {
+    let (fake, dev) = xbox();
+    dev.open().await.unwrap();
+    fake.fail("reset", libc::ENODEV);
+    dev.close().await;
+    assert!(dev.is_gone());
+    assert_eq!(dev.open().await, Err(status::NO_DEVICE));
+
+    let (fake, dev) = xbox();
+    fake.fail("reset", libc::ENODEV);
+    assert_eq!(dev.open().await, Err(status::NO_DEVICE));
+    assert!(dev.is_gone());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn running_adapter_firmware_is_stopped_around_every_session() {
+    let (fake, dev) = xbox();
+    fake.state.lock().unwrap().chip_running = true;
+    dev.open().await.unwrap();
+    {
+        let mut s = fake.state.lock().unwrap();
+        assert_eq!(s.chip_log, ["stop_mac", "reset_mcu"]);
+        assert!(!s.chip_running);
+        // Both bulk IN endpoints were read out in between, and nothing is left behind.
+        let read: Vec<u8> = s.submitted.iter().map(|u| u.endpoint).collect();
+        assert_eq!(read, [0x84, 0x85]);
+        assert!(s.pending.is_empty());
+        s.chip_log.clear();
+        s.chip_running = true; // the client's driver starts its own firmware
+    }
+    dev.close().await;
+    assert_eq!(
+        fake.state.lock().unwrap().chip_log,
+        ["stop_mac", "reset_mcu"],
+        "stopped when the session ends"
+    );
+    fake.state.lock().unwrap().chip_log.clear();
+    dev.open().await.unwrap();
+    assert!(
+        fake.state.lock().unwrap().chip_log.is_empty(),
+        "an idle adapter is left alone"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_adapter_that_does_not_stop_is_never_handed_out() {
+    let (fake, dev) = xbox();
+    {
+        let mut s = fake.state.lock().unwrap();
+        s.chip_running = true;
+        s.chip_stuck = true;
+    }
+    fake.clear_calls();
+    assert_eq!(dev.open().await, Err(-libc::ETIMEDOUT));
+    assert!(fake.calls().contains(&"release_interface(0)".to_string()));
+    // It works again once the adapter has recovered.
+    fake.state.lock().unwrap().chip_stuck = false;
+    dev.open().await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn other_devices_never_get_the_adapter_requests() {
+    let mut other = testdata::xbox_02fe();
+    other[8] = 0x34; // idVendor
+    let (fake, dev) = device_with(other);
+    fake.state.lock().unwrap().chip_running = true;
+    dev.open().await.unwrap();
+    dev.close().await;
+    let s = fake.state.lock().unwrap();
+    assert!(s.chip_log.is_empty() && s.chip_running);
 }
 
 #[test]

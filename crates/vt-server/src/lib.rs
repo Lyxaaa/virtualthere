@@ -5,6 +5,7 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 mod allow;
 mod endpoints;
@@ -213,7 +214,7 @@ impl BoundServer {
                 Err(e) => {
                     // EMFILE, ECONNABORTED, ...: not fatal for the listener.
                     tracing::warn!("accept failed: {e}");
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
             };
@@ -221,12 +222,42 @@ impl BoundServer {
                 tracing::warn!(%peer, "connection refused by allow list");
                 continue;
             }
-            if let Err(e) = stream.set_nodelay(true) {
-                tracing::debug!(%peer, "set_nodelay failed: {e}");
-            }
+            configure_client_socket(&stream, peer);
             let registry = self.registry.clone();
             tokio::spawn(async move { session::serve_connection(registry, stream, peer).await });
         }
+    }
+}
+
+/// How long a client may stay silent on the TCP level before it is probed, how often it is probed,
+/// and how many unanswered probes end the session: a vanished client is noticed within about 25 s.
+const KEEPALIVE_IDLE: Duration = Duration::from_secs(10);
+const KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
+#[cfg(unix)]
+const KEEPALIVE_PROBES: u32 = 3;
+/// Same limit while replies are waiting for an ACK; the kernel sends no keepalive probes then.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SEND_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// Low latency, and detection of clients that vanish without closing the connection (crash, power
+/// loss, cable pulled). Such a session would otherwise hold the device as "busy" for many minutes,
+/// or for good when no reply is outstanding.
+fn configure_client_socket(stream: &tokio::net::TcpStream, peer: SocketAddr) {
+    if let Err(e) = stream.set_nodelay(true) {
+        tracing::debug!(%peer, "set_nodelay failed: {e}");
+    }
+    let socket = socket2::SockRef::from(stream);
+    let keepalive = socket2::TcpKeepalive::new()
+        .with_time(KEEPALIVE_IDLE)
+        .with_interval(KEEPALIVE_INTERVAL);
+    #[cfg(unix)]
+    let keepalive = keepalive.with_retries(KEEPALIVE_PROBES);
+    if let Err(e) = socket.set_tcp_keepalive(&keepalive) {
+        tracing::warn!(%peer, "cannot enable TCP keepalive: {e}");
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    if let Err(e) = socket.set_tcp_user_timeout(Some(SEND_TIMEOUT)) {
+        tracing::warn!(%peer, "cannot set TCP_USER_TIMEOUT: {e}");
     }
 }
 
@@ -237,4 +268,34 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     session::serve_connection(registry, stream, peer).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn accepted_sockets_detect_vanished_clients() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (_client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), async {
+            listener.accept().await.unwrap()
+        });
+        let (stream, peer) = accepted;
+        let before = socket2::SockRef::from(&stream).keepalive().unwrap();
+        assert!(!before, "keepalive is off unless we ask for it");
+
+        configure_client_socket(&stream, peer);
+
+        assert!(stream.nodelay().unwrap());
+        let socket = socket2::SockRef::from(&stream);
+        assert!(socket.keepalive().unwrap());
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(socket.tcp_keepalive_time().unwrap(), KEEPALIVE_IDLE);
+            assert_eq!(socket.tcp_keepalive_interval().unwrap(), KEEPALIVE_INTERVAL);
+            assert_eq!(socket.tcp_keepalive_retries().unwrap(), KEEPALIVE_PROBES);
+            assert_eq!(socket.tcp_user_timeout().unwrap(), Some(SEND_TIMEOUT));
+        }
+    }
 }
